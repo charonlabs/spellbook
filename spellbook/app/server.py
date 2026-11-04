@@ -21,6 +21,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 
 from spellbook.app.protocol import (
     AwarenessResponse,
@@ -36,6 +37,7 @@ from spellbook.app.protocol import (
 )
 from spellbook.app.runtime import CoreAppRuntime
 from spellbook.config import SpellbookConfig
+from spellbook.image_blobs import blob_file_for_name
 from spellbook.config_override import (
     ConfigOverrideBody,
     ConfigOverrideResponse,
@@ -171,6 +173,14 @@ def create_app(
     @app.get("/catchup")
     async def handle_catchup(request: Request) -> CatchupResponse:
         return _runtime_from_request(request).build_catchup()
+
+    @app.get("/blobs/{name}")
+    async def handle_blob(name: str) -> FileResponse:
+        # Read-only: serves transcript image blobs (Show's `image` display).
+        path = blob_file_for_name(name, transcript_path)
+        if path is None:
+            raise HTTPException(status_code=404, detail="blob not found")
+        return FileResponse(path)
 
     @app.get("/awareness")
     async def handle_awareness(request: Request) -> AwarenessResponse:

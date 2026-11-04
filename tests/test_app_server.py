@@ -561,3 +561,23 @@ def test_shutdown_route_closes_websocket_subscriptions(tmp_path: Path) -> None:
 
     assert runtime.shutdown_called is True
     assert shutdown_requests == ["requested"]
+
+
+def test_blob_route_serves_only_transcript_blobs(tmp_path: Path) -> None:
+    client, _ = _make_app(tmp_path)
+    (tmp_path / "blobs").mkdir()
+    (tmp_path / "blobs" / "0123456789ab.png").write_bytes(b"\x89PNG-bytes")
+    (tmp_path / "secret.png").write_bytes(b"nope")
+
+    with client:
+        served = client.get("/blobs/0123456789ab.png")
+        missing = client.get("/blobs/ffffffffffff.png")
+        bad_name = client.get("/blobs/secret.png")
+        traversal = client.get("/blobs/..%2Fsecret.png")
+
+    assert served.status_code == 200
+    assert served.content == b"\x89PNG-bytes"
+    assert served.headers["content-type"] == "image/png"
+    assert missing.status_code == 404
+    assert bad_name.status_code == 404
+    assert traversal.status_code == 404

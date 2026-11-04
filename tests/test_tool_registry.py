@@ -186,6 +186,7 @@ class TestDefaultRegistry:
             "Configure",
             "Pin",
             "Recall",
+            "Show",
         }
         assert "Body" not in DEFAULT_TOOL_REGISTRY.tool_names
         assert "Reach" not in DEFAULT_TOOL_REGISTRY.tool_names
@@ -214,6 +215,7 @@ class TestToolSurfaces:
             "Configure",
             "Pin",
             "Recall",
+            "Show",
             "Body",
             "Minecraft",
             "Reach",
@@ -245,6 +247,7 @@ class TestToolSurfaces:
             "Configure",
             "Pin",
             "Recall",
+            "Show",
         }
         assert "Reach" not in registry.tool_names
 

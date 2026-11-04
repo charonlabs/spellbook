@@ -112,6 +112,7 @@ class ToolsSection(_Section):
     minecraft_url: str = ""
     chorus_url: str = ""
     chorus_entity_name: str = ""
+    show_public_host: str = ""
 
 
 class EntityFile(_Section):
@@ -294,6 +295,7 @@ def build_spellbook_config(
         "chorus_entity_name": chorus_entity_name,
         "body_url": body_url,
         "minecraft_url": minecraft_url,
+        "show_public_host": _clean_optional(tools.show_public_host),
         "session_type": _prefer(overrides.session_type, entity.session_type),
         "cwd": cwd,
         "system_prompt": system_prompt,

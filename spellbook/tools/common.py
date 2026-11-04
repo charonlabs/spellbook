@@ -71,6 +71,7 @@ ToolCategory = Literal[
     "chorus_tools",
     "body",
     "minecraft",
+    "show",
 ]
 
 TOOL_DESCS_DIR = Path(__file__).parent / "descs"
@@ -100,6 +101,7 @@ class ToolMetadata:
     body_url: str | None = None
     minecraft_url: str | None = None
     minecraft_surface: object | None = None
+    show_public_host: str | None = None
     dreaming_runtime: DreamingRuntime | None = None
 
 
@@ -169,6 +171,7 @@ def build_tool_metadata(
                 body_url=config.body_url,
                 minecraft_url=config.minecraft_url,
                 minecraft_surface=_build_minecraft_surface(config.minecraft_url),
+                show_public_host=config.show_public_host,
             )
         case "block_detector":
             assert isinstance(fork_config, BlockDetectorConfig)
@@ -214,6 +217,7 @@ def build_tool_metadata(
                 body_url=config.body_url,
                 minecraft_url=config.minecraft_url,
                 minecraft_surface=_build_minecraft_surface(config.minecraft_url),
+                show_public_host=config.show_public_host,
             )
 
 
