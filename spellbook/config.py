@@ -98,6 +98,8 @@ class SpellbookConfig(BaseModel, frozen=True):
     chorus_entity_name: str | None = None
     body_url: str | None = None
     minecraft_url: str | None = None
+    # Host the human's browser can reach; Show rewrites loopback URLs to it.
+    show_public_host: str | None = None
     base_url: str | None = None  # Custom API base URL (e.g., local vLLM server)
     sleep_enabled: bool = False
     session_type: SessionType = "main"

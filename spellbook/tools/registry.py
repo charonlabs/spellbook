@@ -29,6 +29,7 @@ from spellbook.profiles import ToolSurface
 from spellbook.tools.body import BODY_TOOL
 from spellbook.tools.chorus import REACH_TOOL
 from spellbook.tools.minecraft import MINECRAFT_TOOL
+from spellbook.tools.show import SHOW_TOOL
 from spellbook.tools.skills import SKILL_TOOL
 from spellbook.tools.web import WEB_ANSWER_TOOL, WEB_READ_TOOL, WEB_SEARCH_TOOL
 
@@ -56,7 +57,16 @@ from .sleep import SLEEP_TOOL
 CATEGORY_HIERARCHY: dict[str, frozenset[str]] = {
     "coding": frozenset({"filesystem", "thinking"}),
     "main": frozenset(
-        {"filesystem", "thinking", "memory", "web", "skills", "body", "minecraft"}
+        {
+            "filesystem",
+            "thinking",
+            "memory",
+            "web",
+            "skills",
+            "body",
+            "minecraft",
+            "show",
+        }
     ),
     "chorus": frozenset(
         {
@@ -67,6 +77,7 @@ CATEGORY_HIERARCHY: dict[str, frozenset[str]] = {
             "skills",
             "body",
             "minecraft",
+            "show",
             "chorus_tools",
         }
     ),
@@ -187,6 +198,7 @@ MAIN_TOOLS: list[Tool[Any]] = [
     PIN_TOOL,
     RECALL_TOOL,
     REACH_TOOL,
+    SHOW_TOOL,
 ]
 
 BODY_ENABLED_MAIN_TOOLS: list[Tool[Any]] = [*MAIN_TOOLS, BODY_TOOL]
