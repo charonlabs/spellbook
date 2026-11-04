@@ -48,16 +48,15 @@ def _text(result: ToolExecutionResult) -> str:
 
 
 def _assert_envelope(result: ToolExecutionResult, render_hint: str) -> dict:
+    """Check the flat wire shape; return the payload fields (minus envelope)."""
     display = result.display
-    assert set(display) == {"kind", "render_hint", "render_payload", "text_fallback"}
-    assert display["kind"] == "show"
-    assert display["render_hint"] == render_hint
-    assert isinstance(display["render_payload"], dict)
+    assert display["kind"] == render_hint
+    assert display["text_fallback"]
     # The model (and every non-Circle surface) sees exactly the fallback.
     assert _text(result) == display["text_fallback"]
-    assert display["text_fallback"]
+    assert "render_hint" not in display and "render_payload" not in display
     _assert_no_nulls(display)
-    return display["render_payload"]
+    return {k: v for k, v in display.items() if k not in {"kind", "text_fallback"}}
 
 
 def _assert_no_nulls(value: object) -> None:
@@ -179,8 +178,9 @@ async def test_diff_working_tree(repo: Path) -> None:
     (repo / "b.py").write_text("")
     result = await _show(_meta(repo), display="diff")
     payload = _assert_envelope(result, "diff")
-    assert set(payload) == {"patch"}
-    assert "-two" in payload["patch"] and "+TWO" in payload["patch"]
+    assert set(payload) == {"diff", "stats"}
+    assert payload["stats"] == {"added": 2, "removed": 2}
+    assert "-two" in payload["diff"] and "+TWO" in payload["diff"]
     assert _text(result).splitlines() == [
         "Diff of the working tree: 2 files, +2 −2",
         "  a.py | +2 −1",
@@ -196,7 +196,8 @@ async def test_diff_single_path_with_title(repo: Path) -> None:
     payload = _assert_envelope(result, "diff")
     assert payload["path"] == "a.py"
     assert payload["title"] == "trim"
-    assert "b.py" not in payload["patch"]
+    assert payload["stats"] == {"added": 0, "removed": 2}
+    assert "b.py" not in payload["diff"]
     assert _text(result).startswith("Diff of a.py — trim: 1 file, +0 −2")
 
 
@@ -210,10 +211,10 @@ async def test_diff_ref_and_range(repo: Path) -> None:
     vs_parent = _assert_envelope(
         await _show(_meta(repo), display="diff", ref="HEAD~1"), "diff"
     )
-    assert "+changed" in vs_parent["patch"]
+    assert "+changed" in vs_parent["diff"]
 
     ranged = await _show(_meta(repo), display="diff", ref=f"{first}..{head}")
-    assert _assert_envelope(ranged, "diff")["patch"] == vs_parent["patch"]
+    assert _assert_envelope(ranged, "diff")["diff"] == vs_parent["diff"]
     assert f"({first}..{head})" in _text(ranged)
 
 
@@ -225,8 +226,8 @@ async def test_diff_staged(repo: Path) -> None:
     payload = _assert_envelope(
         await _show(_meta(repo), display="diff", staged=True), "diff"
     )
-    assert "+staged" in payload["patch"]
-    assert "unstaged" not in payload["patch"]
+    assert "+staged" in payload["diff"]
+    assert "unstaged" not in payload["diff"]
 
 
 @pytest.mark.asyncio
@@ -234,7 +235,7 @@ async def test_diff_untracked_new_file(repo: Path) -> None:
     (repo / "new.py").write_text("fresh\nfile\n")
     result = await _show(_meta(repo), display="diff", path="new.py")
     payload = _assert_envelope(result, "diff")
-    assert "+fresh" in payload["patch"]
+    assert "+fresh" in payload["diff"]
     assert "new.py | +2 −0" in _text(result)
 
 
@@ -555,3 +556,36 @@ def test_show_record_carries_description() -> None:
     record = next(r for r in DEFAULT_TOOL_REGISTRY.records if r.name == "Show")
     assert "Show the human something" in record.input_schema["description"]
     assert record.category == "show"
+
+
+def test_wire_shape_is_flat_for_circle_dispatch() -> None:
+    """Circle routes on `display.kind`; payload fields sit beside it."""
+    result = show_tools.ShowResult(
+        render_hint="diff",
+        render_payload=show_tools.DiffPayload(
+            diff="--- a\n+++ b\n",
+            stats=show_tools.DiffStats(added=1, removed=0),
+            path="src/app.ts",
+        ),
+        text_fallback="Diff of src/app.ts",
+    )
+    assert result.to_display() == {
+        "kind": "diff",
+        "diff": "--- a\n+++ b\n",
+        "stats": {"added": 1, "removed": 0},
+        "path": "src/app.ts",
+        "text_fallback": "Diff of src/app.ts",
+    }
+
+
+def test_component_spec_kind_stays_nested() -> None:
+    """A spec's own `kind` must not collide with the display's `kind`."""
+    display = show_tools.ShowResult(
+        render_hint="component",
+        render_payload=show_tools.ComponentPayload(
+            mode="spec", spec={"kind": "mermaid"}
+        ),
+        text_fallback="a diagram",
+    ).to_display()
+    assert display["kind"] == "component"
+    assert display["spec"] == {"kind": "mermaid"}

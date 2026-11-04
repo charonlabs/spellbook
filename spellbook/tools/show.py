@@ -2,10 +2,12 @@
 
 Show is a display tool, not a context tool. Every invocation resolves to a
 ``ShowResult`` — ``render_hint`` + ``render_payload`` + ``text_fallback`` —
-carried on the ordinary tool-result ``display`` dict as
-``{"kind": "show", ...}``. Circle dispatches on ``render_hint``; every other
-surface (TUI, iMessage, MAIL, and the entity's own context) sees only the
-short ``text_fallback``, which is also the tool result's text content.
+flattened onto the ordinary tool-result ``display`` dict as
+``{"kind": <render_hint>, **render_payload, "text_fallback": ...}`` so Circle's
+existing ``display.kind`` dispatch routes it (``diff`` reuses the Edit diff
+renderer). Every other surface (TUI, iMessage, MAIL, and the entity's own
+context) sees only the short ``text_fallback``, which is also the tool
+result's text content.
 
 "Reference, don't reproduce": diffs are resolved by running git, terminal
 output is resolved from the canonical transcript by call_id, images are
@@ -38,7 +40,7 @@ ShowDisplay = Literal["file", "diff", "url", "component", "terminal", "image"]
 RenderAs = Literal["code", "markdown"]
 ComponentMode = Literal["spec", "jsx"]
 
-SHOW_DISPLAY_KIND = "show"
+RESERVED_DISPLAY_KEYS = frozenset({"kind", "text_fallback"})
 MAX_DIFF_CHARS = 1_000_000
 GIT_TIMEOUT_SECONDS = 30.0
 MARKDOWN_SUFFIXES = frozenset({".md", ".markdown", ".mdx"})
@@ -62,8 +64,14 @@ class FilePayload(_Payload):
     highlight_lines: list[int] | None = None
 
 
+class DiffStats(_Payload):
+    added: int
+    removed: int
+
+
 class DiffPayload(_Payload):
-    patch: str
+    diff: str  # a unified patch; Circle's DiffBody reads `display.diff`
+    stats: DiffStats
     path: str | None = None
     title: str | None = None
 
@@ -114,9 +122,15 @@ class ShowResult(BaseModel, frozen=True):
     text_fallback: str
 
     def to_display(self) -> dict[str, Any]:
+        """The wire shape: ``kind`` is the render hint, payload fields flat."""
+        payload = self.render_payload.model_dump(mode="json", exclude_none=True)
+        reserved = RESERVED_DISPLAY_KEYS.intersection(payload)
+        if reserved:  # a payload model must never shadow the envelope
+            raise ValueError(f"Show payload uses reserved keys: {sorted(reserved)}")
         return {
-            "kind": SHOW_DISPLAY_KIND,
-            **self.model_dump(mode="json", exclude_none=True),
+            "kind": self.render_hint,
+            **payload,
+            "text_fallback": self.text_fallback,
         }
 
     def to_execution_result(self) -> ToolExecutionResult:
@@ -380,7 +394,12 @@ async def _show_diff(meta: ToolMetadata, input: ShowInput) -> ShowResult:
 
     return ShowResult(
         render_hint="diff",
-        render_payload=DiffPayload(patch=patch, path=input.path, title=input.title),
+        render_payload=DiffPayload(
+            diff=patch,
+            stats=DiffStats(added=added, removed=removed),
+            path=input.path,
+            title=input.title,
+        ),
         text_fallback="\n".join(lines),
     )
 
