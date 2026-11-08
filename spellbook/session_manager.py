@@ -1,4 +1,5 @@
 import logging
+from functools import partial
 from pathlib import Path
 from typing import Literal, Protocol
 from uuid import uuid4
@@ -34,6 +35,7 @@ from spellbook.session_lifecycle import (
     SessionContext,
     SessionLifecycle,
 )
+from spellbook.spelltrace import TraceLineage, build_call_tracer
 from spellbook.slash_commands import SlashCommandHandler, parse_slash_command_message
 from spellbook.skills.manager import SkillManager, SkillManagerRoundLifecycle
 from spellbook.system_response import SystemResponse
@@ -277,13 +279,17 @@ class SessionManager:
         record_tap: RecordTap | None = None,
         custom_surface: CustomSurface | None = None,
         refusal_render_policy: RefusalRenderPolicy | None = None,
+        trace_lineage: TraceLineage | None = None,
     ) -> "SessionManager":
         """Build a `SessionManager`. Always needs a transcript path. If not resuming (i.e. the transcript
         does not exist), must also pass a `SpellbookConfig` to intialize the new session.
 
         ``refusal_render_policy`` is an explicit composition override used by
         controlled runtimes. Normal sessions use the latest transcript policy,
-        falling back to the production partial-note default."""
+        falling back to the production partial-note default.
+
+        ``trace_lineage`` identifies the spawning session for SpellTrace; the
+        fork runner supplies it, nothing else needs to."""
         is_resume = transcript_path.exists()
         if not is_resume:
             if config is None:
@@ -435,11 +441,23 @@ class SessionManager:
             ),
         )
         footer_controller.bind_debug_emitter(debug_emitter)
+        call_tracer = build_call_tracer(
+            session_id=session_id,
+            session_type=config.session_type,
+            provider=config.provider,
+            entity_name=config.chorus_entity_name,
+            transcript_path=transcript_path,
+            fork_type=fork_config.type if fork_config is not None else None,
+            lineage=trace_lineage,
+            turn_idx=lambda: recorder.current_turn_idx,
+        )
         fork_runner = ForkRunner(
             parent_config=config,
             parent_transcript_path=transcript_path,
             recorder=recorder,
-            session_builder=cls.build,
+            session_builder=cls.build
+            if call_tracer is None
+            else partial(cls.build, trace_lineage=call_tracer.identity.lineage),
             debug_emitter=debug_emitter,
         )
         nursery = Nursery(config=config, debug_emitter=debug_emitter)
@@ -514,6 +532,7 @@ class SessionManager:
             backend=backend,
             config=config,
             surface_builder=surface_builder,
+            tracer=call_tracer,
         )
         executor = Executor(
             config=config,
