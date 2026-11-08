@@ -392,6 +392,7 @@ FooterType = Literal[
     "conduit",
     "surface",
     "minecraft",
+    "disclosure",
 ]
 FooterSource = Literal[
     "telemetry",
