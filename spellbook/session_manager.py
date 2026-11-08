@@ -17,7 +17,7 @@ from spellbook.footer import (
 )
 from spellbook.fork import ForkConfig, ForkRunner
 from spellbook.hearth import HearthSettings
-from spellbook.ir_types import IRFooter, IRInboundMessage, IRSkillCatalog
+from spellbook.ir_types import IRInboundMessage, IRSkillCatalog
 from spellbook.loop import run_loop
 from spellbook.nursery import Nursery
 from spellbook.rehydrator import Rehydrator
@@ -420,13 +420,13 @@ class SessionManager:
             recorder.queue_footer(rehydrated.config_override_disclosure_footer)
         # SpellTrace disclosure: if wire tracing is active, tell the entity
         if os.environ.get("SPELLTRACE"):
-            recorder.queue_footer(IRFooter(
+            footer_controller.queue_footer(
                 text="Wire tracing is active — your API requests are being recorded for diagnostics.",
-                type="disclosure",
+                footer_type="disclosure",
                 source="runtime",
                 key="spelltrace_disclosure",
                 priority=90,  # low priority, after more important footers
-            ))
+            )
         timekeeper: Timekeeper | None = None
         if profile.ambient_time:
             timekeeper = Timekeeper(config=config, footer_c=footer_controller)
