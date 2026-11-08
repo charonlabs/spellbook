@@ -25,6 +25,7 @@ from .backends.model_backend import ModelBackend, RequestSurface
 from .cancel_token import CancelToken
 from .config import SpellbookConfig
 from .ir_types import IRBlock, IRGeneration
+from .spelltrace import CallTracer, TraceCall
 from .surface_builder import RequestSurfaceBuilder
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,7 @@ class Generator:
         retry_cap_seconds: float = _DEFAULT_RETRY_CAP_SECONDS,
         retry_jitter_seconds: Callable[[float], float] | None = None,
         sleep: Callable[[float], Coroutine[Any, Any, None]] = asyncio.sleep,
+        tracer: CallTracer | None = None,
     ):
         if max_retry_attempts < 1:
             raise ValueError("max_retry_attempts must be at least 1")
@@ -63,6 +65,8 @@ class Generator:
         self._retry_cap_seconds = retry_cap_seconds
         self._retry_jitter_seconds = retry_jitter_seconds or _retry_jitter_seconds
         self._sleep = sleep
+        # SpellTrace wire capture; observational, None unless SPELLTRACE=1.
+        self._tracer = tracer
 
     async def run(
         self,
@@ -87,9 +91,18 @@ class Generator:
         )
         attempt = 1
         while True:
+            trace = (
+                self._tracer.begin(surface, attempt=attempt)
+                if self._tracer is not None
+                else None
+            )
             try:
-                return await self._run_once(surface, cancel_token, lifecycle)
+                generation = await self._run_once(
+                    surface, cancel_token, lifecycle, trace
+                )
             except Exception as exc:
+                if trace is not None:
+                    trace.fail(exc)
                 if (
                     not _is_retryable_generation_error(exc)
                     or attempt >= self._max_retry_attempts
@@ -122,12 +135,22 @@ class Generator:
                         usage=None,
                     )
                 attempt += 1
+            except BaseException as exc:
+                # Task cancellation / interpreter exit: close the trace row.
+                if trace is not None:
+                    trace.fail(exc)
+                raise
+            else:
+                if trace is not None:
+                    trace.finish(generation)
+                return generation
 
     async def _run_once(
         self,
         surface: RequestSurface,
         cancel_token: CancelToken,
         lifecycle: RoundLifecycle,
+        trace: TraceCall | None = None,
     ) -> IRGeneration:
         first_event_seen = False
         async with self.backend.stream(surface, cancel_token) as stream:
@@ -161,6 +184,8 @@ class Generator:
 
                 if not first_event_seen:
                     first_event_seen = True
+                    if trace is not None:
+                        trace.mark_first_event()
                     logger.info(
                         "generator.first_stream_event model=%s event=%s kind=%s",
                         surface.model,
