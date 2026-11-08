@@ -524,7 +524,7 @@ def build_call_tracer(
     entity = (
         entity_name
         or (lineage.entity if lineage is not None else None)
-        or transcript_path.stem
+        or entity_from_transcript_path(str(transcript_path))
     )
     identity = TraceIdentity(
         entity=entity,
@@ -538,6 +538,20 @@ def build_call_tracer(
     return CallTracer(
         identity=identity, writer=_writer_for(pool_path(env)), turn_idx=turn_idx
     )
+
+
+def entity_from_transcript_path(transcript_path: str) -> str:
+    """Best entity name a path offers when no Chorus name is configured.
+
+    App-server layout is ``…/sessions/<entity>/transcript.jsonl`` with forks
+    under ``…/<entity>/forks/…``; otherwise the file stem is all we have."""
+    path = Path(transcript_path)
+    parts = path.parts
+    if "forks" in parts:
+        idx = len(parts) - 1 - parts[::-1].index("forks")
+        if idx > 0:
+            return parts[idx - 1]
+    return path.parent.name if path.stem == "transcript" else path.stem
 
 
 def decode_request(encoding: str, blob: bytes) -> dict[str, Any]:

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SpellTrace</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="brand">
+      <span class="logo">◈</span> SpellTrace
+      <span id="live" class="live" title="ingest status"></span>
+    </div>
+    <div id="sessions"></div>
+    <div id="status" class="status"></div>
+  </aside>
+  <main id="main">
+    <header id="session-header"></header>
+    <div id="chart"></div>
+    <div id="table-wrap"><table id="calls"></table></div>
+  </main>
+  <div id="resizer" hidden></div>
+  <section id="panel" hidden>
+    <header id="panel-header"></header>
+    <div id="panel-body"></div>
+  </section>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>

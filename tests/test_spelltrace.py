@@ -394,3 +394,20 @@ async def test_session_manager_wires_tracer_only_when_enabled(
         entity="wanderer", session_id=on.session_id
     )
     tracer.writer.close()
+
+
+def test_entity_falls_back_to_session_directory(tmp_path: Path) -> None:
+    env = {"SPELLTRACE": "1", "SPELLTRACE_DB": str(tmp_path / "e.db")}
+    tracer = build_call_tracer(
+        session_id="s",
+        session_type="main",
+        provider="anthropic",
+        entity_name=None,
+        transcript_path=Path("/x/sessions/meta-claude/transcript.jsonl"),
+        fork_type=None,
+        lineage=None,
+        env=env,
+    )
+    assert tracer is not None
+    assert tracer.identity.entity == "meta-claude"
+    tracer.writer.close()
