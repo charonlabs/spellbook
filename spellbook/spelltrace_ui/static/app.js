@@ -451,14 +451,16 @@ function messageCard(kind, op, view, extra = "", open = true, idxLabel = null) {
     <div class="card-h" data-toggle="${id}"><span class="op">${op}</span>
       <span class="idx">#${idxLabel ?? view.index}</span><span class="role ${esc(view.role)}">${esc(view.role)}</span>
       ${partsSummary(view)}<span class="sp"></span><span class="dim mono">${chars(view.chars, true)}</span>
-      <button class="linkbtn" data-fullmsg="${view.hash}" data-target="${id}f">full text</button></div>
-    <div class="card-b" id="${id}" ${open ? "" : "hidden"}>${extra || partBlocks(view)}<div id="${id}f" class="fulltext" hidden></div></div></div>`;
+      <button class="linkbtn" data-fullmsg="${view.hash}" data-target="${id}f" data-off="full text" data-on="${extra ? "show changes" : "truncated"}">full text</button></div>
+    <div class="card-b" id="${id}" ${open ? "" : "hidden"}>
+      <div id="${id}p">${extra || partBlocks(view)}</div>
+      <div id="${id}f" class="fulltext" data-replaces="${id}p" hidden></div></div></div>`;
 }
 function changeHtml(ch, ev) {
   switch (ch.type) {
     case "ttl_collapse":
       return `<div class="change ttl"><div class="change-h">⏳ TTL collapse · ${esc(ch.tool || "?")} result ${chars(ch.old_chars)} → ${chars(ch.new_chars)}
-          <button class="linkbtn" data-fullmsg="${ev.prev_hash}" data-target="o${ev.prev_hash}">show original</button></div>
+          <button class="linkbtn" data-fullmsg="${ev.prev_hash}" data-target="o${ev.prev_hash}" data-off="show original" data-on="hide original">show original</button></div>
         <pre>${esc(ch.stub)}</pre><div id="o${ev.prev_hash}" hidden></div></div>`;
     case "footer_added":
       return `<div class="change footer"><div class="change-h">+ footer</div><pre class="diff"><span class="a">${esc(ch.text)}</span></pre></div>`;
@@ -679,14 +681,29 @@ $("#panel-body").addEventListener("click", async (e) => {
   if (fm) {
     e.stopPropagation();
     const target = document.getElementById(fm.dataset.target);
-    if (!target) return;
+    if (!target || fm.dataset.busy) return;
     target.closest(".card-b")?.removeAttribute("hidden");
-    if (target.dataset.loaded === fm.dataset.fullmsg) { target.hidden = !target.hidden; return; }
-    target.hidden = false;
+    // "full text" swaps the truncated preview out in place; "show original" (TTL) has no
+    // data-replaces and reveals alongside the stub for comparison.
+    const preview = target.dataset.replaces ? document.getElementById(target.dataset.replaces) : null;
+    const setOpen = (open) => {
+      target.hidden = !open;
+      if (preview) preview.hidden = open;
+      if (fm.dataset.on) fm.textContent = open ? fm.dataset.on : fm.dataset.off;
+    };
+    if (target.dataset.loaded === fm.dataset.fullmsg) { setOpen(target.hidden); return; }
+    fm.dataset.busy = "1";
     target.innerHTML = `<div class="loading">loading…</div>`;
-    const v = await api(`/api/message/${fm.dataset.fullmsg}`);
-    target.dataset.loaded = fm.dataset.fullmsg;
-    target.innerHTML = partBlocks(v) + rawToggle(fm.dataset.fullmsg);
+    setOpen(true);
+    try {
+      const v = await api(`/api/message/${fm.dataset.fullmsg}`);
+      target.dataset.loaded = fm.dataset.fullmsg;
+      target.innerHTML = partBlocks(v) + rawToggle(fm.dataset.fullmsg);
+    } catch (err) {
+      target.innerHTML = `<div class="err-box">${esc(err.message)}</div>`;
+    } finally {
+      delete fm.dataset.busy;
+    }
     return;
   }
   const raw = e.target.closest("[data-raw]");

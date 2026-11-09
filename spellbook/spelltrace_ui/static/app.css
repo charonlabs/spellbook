@@ -20,6 +20,9 @@
   --panel-w: 52vw;
 }
 * { box-sizing: border-box; }
+/* `hidden` must always win: author rules like `#panel { display: flex }` otherwise
+   override the UA's [hidden] style, leaving "closed" elements laid out in the grid. */
+[hidden] { display: none !important; }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
   font: 13px/1.45 var(--sans); }
 button { font: inherit; color: inherit; }
@@ -223,4 +226,4 @@ details > .body { padding: 8px 2px; }
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb { background: #232a3a; border-radius: 5px; border: 2px solid var(--bg); }
 ::-webkit-scrollbar-track { background: transparent; }
-.fulltext { margin-top: 10px; border-top: 1px dashed var(--border); padding-top: 4px; }
+.fulltext > .loading { padding: 14px; }
