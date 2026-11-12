@@ -42,6 +42,7 @@ from spellbook.slash_commands import SlashCommandHandler, parse_slash_command_me
 from spellbook.skills.manager import SkillManager, SkillManagerRoundLifecycle
 from spellbook.system_response import SystemResponse
 from spellbook.surface_builder import RequestSurfaceBuilder
+from spellbook.server_clearing import server_tool_clearing_for
 from spellbook.tool_surface import (
     TOOL_SURFACE_FOOTER_KEY,
     diff_tool_schemas,
@@ -522,6 +523,7 @@ class SessionManager:
             sleep_enabled=config.sleep_enabled,
             analysis_projector=refusal_renderer.project_analysis,
             prefix_policy=config.prefix_policy,
+            server_tool_clearing=server_tool_clearing_for(config),
         )
         await homunculus.rehydrate(rehydrated)
 

@@ -32,6 +32,7 @@ from spellbook.homunculus.common import (
 from spellbook.homunculus.gas_gauge import GasGauge
 from spellbook.homunculus.planner import ForcedSleepHistory, Planner
 from spellbook.homunculus.prefix_epoch import (
+    SERVER_CLEARING_FOOTER_KEY,
     PREFIX_EPOCH_FOOTER_KEY,
     EpochSnapshot,
     build_epoch_record,
@@ -71,6 +72,7 @@ from ..ir_types import (
 from ..rehydrator import RehydrationResult
 
 if TYPE_CHECKING:
+    from spellbook.server_clearing import ServerToolClearing
     from spellbook.debug_visibility import DebugEmitter
 
 
@@ -99,9 +101,12 @@ class Homunculus:
         sleep_enabled: bool = False,
         analysis_projector: Callable[[Sequence[IRBlock]], list[IRBlock]] | None = None,
         prefix_policy: PrefixPolicy = "legacy",
+        server_tool_clearing: "ServerToolClearing | None" = None,
     ):
         self._config = config
         self._prefix_policy: PrefixPolicy = prefix_policy
+        self._server_tool_clearing = server_tool_clearing
+        self._server_cleared_tool_uses = 0
         self._epoch: EpochSnapshot | None = None
         self._epoch_pending: PrefixEpochReason | None = None
         self._epoch_listeners: list[Callable[[IRPrefixEpochRecord], None]] = []
@@ -187,16 +192,24 @@ class Homunculus:
         crash. Call once the session is composed (listeners registered)."""
         if self._prefix_policy != "epoch":
             return None
+        record: IRPrefixEpochRecord | None = None
         if self._epoch_pending is not None:
-            return self._take_epoch(self._epoch_pending)
-        if self._epoch is None:
+            record = self._take_epoch(self._epoch_pending)
+        elif self._epoch is None:
             reason: PrefixEpochReason = (
                 "policy_adopted"
                 if self._block_manager.context_blocks
                 else "session_start"
             )
-            return self._take_epoch(reason)
-        return None
+            record = self._take_epoch(reason)
+        if self._server_tool_clearing is not None and self._epoch is not None:
+            # What the server already clears was disclosed before the restart.
+            self._server_cleared_tool_uses = len(
+                self._server_tool_clearing.cleared_call_ids(
+                    self._render_epoch_context(self._epoch)
+                )
+            )
+        return record
 
     def take_pending_epoch(self) -> IRPrefixEpochRecord | None:
         """Land a requested epoch at a turn boundary."""
@@ -226,6 +239,9 @@ class Homunculus:
         semantic_blocks = self._block_manager.semantic_blocks
         collapsed = self._ttl_registry.expired_call_ids()
         lands_edits = reason in ("sleep", "forced_sleep")
+        if lands_edits:
+            self._materialize_server_cleared(previous)
+            collapsed = self._ttl_registry.expired_call_ids()
         previous_horizon = previous.thinking_horizon if previous is not None else 0
         # Baselines change nothing that renders, so they keep every thinking
         # block; an epoch that lands edits resets thinking to "from now on".
@@ -284,6 +300,76 @@ class Homunculus:
             listener(record)
         return record
 
+    def _materialize_server_cleared(self, previous: EpochSnapshot | None) -> None:
+        """Collapse client-side whatever server-side clearing was hiding.
+
+        Server clearing is stateless: once a Sleep compacts old tool uses the
+        count can fall below the trigger and cleared results would reappear.
+        Recording them as collapsed (TTL source ``server_clear``) keeps them
+        gone. Computed over what was last sent, so it matches the server."""
+        clearing = self._server_tool_clearing
+        if clearing is None:
+            return
+        sent = (
+            self._render_epoch_context(previous)
+            if previous is not None
+            else self._render_canonical_context()
+        )
+        cleared = set(clearing.cleared_call_ids(sent))
+        if not cleared:
+            return
+        expired = self._ttl_registry.expired_call_ids()
+        for block in self._block_manager.context_blocks:
+            if (
+                isinstance(block, IRToolResultBlock)
+                and block.call_id in cleared
+                and block.call_id not in expired
+            ):
+                try:
+                    self._ttl_registry.forget(block, source="server_clear")
+                except ValueError:
+                    # Nothing collapsible (e.g. empty output) — nothing to show.
+                    continue
+
+    def _observe_context_edits(self, generation: IRGeneration) -> None:
+        """Tell the entity when server-side clearing removes more of its old
+        tool results — server edits are still edits, never silent ones."""
+        cleared = max(
+            (
+                edit.cleared_tool_uses or 0
+                for edit in generation.context_edits
+                if edit.cleared_tool_uses is not None
+            ),
+            default=0,
+        )
+        previously = self._server_cleared_tool_uses
+        self._server_cleared_tool_uses = cleared
+        if cleared <= previously:
+            return
+        keep = (
+            self._server_tool_clearing.keep
+            if self._server_tool_clearing is not None
+            else None
+        )
+        kept = f", keeping your {keep} most recent" if keep is not None else ""
+        self._footer_c.queue_footer(
+            text=(
+                f"The API now clears {cleared} of your older tool results from "
+                f"view{kept}. Their full outputs remain in your transcript; your "
+                "next Sleep records them as collapsed."
+            ),
+            footer_type="notif",
+            source="runtime",
+            key=SERVER_CLEARING_FOOTER_KEY,
+        )
+
+    def _render_canonical_context(self) -> list[IRBlock]:
+        context: list[IRBlock] = []
+        for b in self._block_manager.semantic_blocks:
+            context.extend(self._block_manager.render_block(semantic_block=b))
+        context.extend(self._block_manager.render_tail())
+        return self._ttl_registry.collapse_blocks(context)
+
     def _render_epoch_context(self, epoch: EpochSnapshot) -> list[IRBlock]:
         manager = self._block_manager
         context: list[IRBlock] = []
@@ -335,12 +421,7 @@ class Homunculus:
         epoch = self.epoch
         if epoch is not None:
             return self._render_epoch_context(epoch)
-        context: list[IRBlock] = []
-        for b in self._block_manager.semantic_blocks:
-            context.extend(self._block_manager.render_block(semantic_block=b))
-
-        context.extend(self._block_manager.render_tail())
-        return self._ttl_registry.collapse_blocks(context)
+        return self._render_canonical_context()
 
     async def render_reflect(
         self, block_idx: int | None = None
@@ -914,6 +995,7 @@ class Homunculus:
         await self.integrate_context_blocks(generation.blocks, usage=generation.usage)
         if generation.usage is not None:
             self._gas_gauge.observe(generation.usage.total_input_tokens)
+        self._observe_context_edits(generation)
 
     async def integrate_execution(self, execution: IRExecution) -> None:
         """Absorb an execution's output"""

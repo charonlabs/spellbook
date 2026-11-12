@@ -37,6 +37,7 @@ from ..ir_types import (
 
 REDACTED_THINKING_KIND = "redacted_thinking"
 PREFIX_EPOCH_FOOTER_KEY = "prefix_epoch"
+SERVER_CLEARING_FOOTER_KEY = "server_tool_clearing"
 
 
 def is_thinking(block: IRBlock) -> bool:

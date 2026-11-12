@@ -41,8 +41,10 @@ from spellbook.surface_builder import RequestSurfaceBuilder
 
 from ..cancel_token import CancelToken
 from .model_backend import ProviderRecovery
+from ..server_clearing import CONTEXT_MANAGEMENT_BETA, ServerToolClearing
 from ..ir_types import (
     IRAssistantTextBlock,
+    IRContextEdit,
     IRBlock,
     IRGeneration,
     IRImageBase64Source,
@@ -114,6 +116,7 @@ class AnthropicGenerationStream(GenerationStream):
         self._active_refusal_debug: _RefusalDebugSegment | None = None
         self._refusal_debug_segments: list[_RefusalDebugSegment] = []
         self._input_transformations: list[IRInputTransformation] = []
+        self._context_edits: list[IRContextEdit] = []
 
     async def __aenter__(self) -> "AnthropicGenerationStream":
         logger.info("anthropic.stream_context_enter model=%s", self._model)
@@ -162,6 +165,7 @@ class AnthropicGenerationStream(GenerationStream):
                 stop_reason="refusal",
                 usage=_normalize_usage(self._response.usage),
                 input_transformations=list(self._input_transformations),
+                context_edits=list(self._context_edits),
             )
 
         blocks, has_tool_use = _normalize_content_blocks(
@@ -181,6 +185,7 @@ class AnthropicGenerationStream(GenerationStream):
             stop_reason=stop_reason,
             usage=usage,
             input_transformations=list(self._input_transformations),
+            context_edits=list(self._context_edits),
         )
 
     def get_current_response(self, *, stop_reason: StopReason) -> IRGeneration:
@@ -209,6 +214,7 @@ class AnthropicGenerationStream(GenerationStream):
             stop_reason=stop_reason,
             usage=_normalize_usage(snapshot.usage),
             input_transformations=list(self._input_transformations),
+            context_edits=list(self._context_edits),
         )
 
     def _normalize_event(self, event: Any) -> IRStreamEvent | None:  # noqa: ANN401
@@ -221,6 +227,9 @@ class AnthropicGenerationStream(GenerationStream):
             if getattr(event, "input_transformations", None) is not None:
                 self._input_transformations = []
                 self._observe_input_transformations(event)
+            edits = _parse_context_edits(getattr(event, "context_management", None))
+            if edits:
+                self._context_edits = edits
             return None
         if event.type == "content_block_start":
             if event.content_block.type == "thinking":
@@ -422,8 +431,10 @@ class AnthropicBackend(ModelBackend):
         *,
         client: AsyncAnthropic | None = None,
         drop_mismatched_thinking: bool = False,
+        server_tool_clearing: ServerToolClearing | None = None,
     ):
         self.client = client or AsyncAnthropic()
+        self._server_tool_clearing = server_tool_clearing
         self._sticky_recoveries: set[str] = set()
         # Epoch sessions strip pre-epoch thinking deterministically; drop_block
         # is the safety net for an edit nobody planned (logged as a mismatch).
@@ -447,18 +458,31 @@ class AnthropicBackend(ModelBackend):
     ) -> RequestSurface:
         if model == "claude-opus-4-7" and effort == "high":
             effort = "xhigh"
+        betas: tuple[str, ...] = (THINKING_BINDING_BETA,)
+        context_management: dict[str, Any] | None = None
+        clearing_frontier: int | None = None
+        clearing = self._server_tool_clearing
+        if clearing is not None:
+            betas = (*betas, CONTEXT_MANAGEMENT_BETA)
+            context_management = {"edits": [clearing.edit()]}
+            clearing_frontier = clearing.frontier_index(blocks)
         return RequestSurface(
             model=model,
             system=system,
             tools=tools,
             messages=_ir_blocks_to_message_params(
-                blocks, cache_breakpoint_before=cache_breakpoint_before
+                blocks,
+                cache_breakpoint_before=cache_breakpoint_before,
+                # Park a breakpoint on the first uncleared tool_use: a chunk
+                # event then rewrites only what follows it (P3).
+                frontier_breakpoint_at=clearing_frontier,
             ),
             thinking=self._thinking_config(),
             output_config={"effort": effort},
             cache_control={"type": "ephemeral", "ttl": "1h"},
             max_output_tokens=max_output_tokens,
-            betas=(THINKING_BINDING_BETA,),
+            betas=betas,
+            context_management=context_management,
         )
 
     def _thinking_config(self) -> dict[str, Any]:
@@ -547,6 +571,8 @@ class AnthropicBackend(ModelBackend):
             surface.output_config is not None,
             surface.cache_control is not None,
         )
+        if surface.context_management is not None:
+            kwargs["context_management"] = surface.context_management
         stream_ctx = self._stream_without_transform(kwargs, betas=surface.betas)
         return AnthropicGenerationStream(stream_ctx, model=surface.model)
 
@@ -747,6 +773,32 @@ def _normalize_partial_content_blocks(
     return blocks, has_tool_use
 
 
+def _parse_context_edits(raw: object) -> list[IRContextEdit]:
+    """Parse ``context_management.applied_edits`` leniently (telemetry)."""
+    edits = _details_value(raw, "applied_edits") if raw is not None else None
+    if not isinstance(edits, Sequence) or isinstance(edits, (str, bytes)):
+        return []
+    parsed: list[IRContextEdit] = []
+    for entry in edits:
+        kind = _details_value(entry, "type")
+        if kind is None:
+            continue
+
+        def _int(key: str, entry: object = entry) -> int | None:
+            value = _details_value(entry, key)
+            return value if isinstance(value, int) else None
+
+        parsed.append(
+            IRContextEdit(
+                type=str(kind),
+                cleared_tool_uses=_int("cleared_tool_uses"),
+                cleared_thinking_turns=_int("cleared_thinking_turns"),
+                cleared_input_tokens=_int("cleared_input_tokens"),
+            )
+        )
+    return parsed
+
+
 def _parse_input_transformations(raw: object) -> list[IRInputTransformation]:
     """Parse ``input_transformations`` leniently: entries we can't read are
     skipped, never fatal — this is telemetry, and the provider documents that
@@ -839,17 +891,28 @@ def _shared_prefix_marker(
 
 
 def _ir_blocks_to_message_params(
-    blocks: Sequence[IRBlock], *, cache_breakpoint_before: int | None = None
+    blocks: Sequence[IRBlock],
+    *,
+    cache_breakpoint_before: int | None = None,
+    frontier_breakpoint_at: int | None = None,
 ) -> list[MessageParam]:
     messages: list[MessageParam] = []
-    marker = _shared_prefix_marker(blocks, cache_breakpoint_before)
-    marked = False
+    markers = [
+        marker
+        for marker in (
+            _shared_prefix_marker(blocks, cache_breakpoint_before),
+            None
+            if frontier_breakpoint_at is None
+            else _shared_prefix_marker(blocks, frontier_breakpoint_at + 1),
+        )
+        if marker is not None
+    ]
+    pending_marks = {id(marker) for marker in markers}
 
     def _mark(block: IRBlock, param: Any) -> Any:  # noqa: ANN401 - TypedDict params
-        nonlocal marked
-        if not marked and block is marker:
+        if id(block) in pending_marks:
             param["cache_control"] = dict(SHARED_PREFIX_CACHE_CONTROL)
-            marked = True
+            pending_marks.discard(id(block))
         return param
 
     buffer: list[IRBlock] = []

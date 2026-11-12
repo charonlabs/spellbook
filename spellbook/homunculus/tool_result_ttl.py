@@ -306,8 +306,10 @@ class ToolResultTTLRegistry:
         )
         return state
 
-    def forget(self, block: IRToolResultBlock) -> ToolResultTTL:
-        """Collapse a tool result immediately and persist the manual TTL decision."""
+    def forget(
+        self, block: IRToolResultBlock, *, source: ToolResultTTLSource = "manual"
+    ) -> ToolResultTTL:
+        """Collapse a tool result immediately and persist the TTL decision."""
         existing = self._ttls.get(block.call_id)
         if existing is not None and existing.remaining <= 0:
             return existing
@@ -341,7 +343,7 @@ class ToolResultTTLRegistry:
             call_id=block.call_id,
             replace_content=replace_content,
             ttl=0,
-            source="manual",
+            source=source,
             output_ref=output_ref,
         )
 

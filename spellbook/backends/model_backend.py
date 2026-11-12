@@ -52,6 +52,8 @@ class RequestSurface:
     max_output_tokens: int = 128_000
     # Provider beta flags this request needs (Anthropic: ``anthropic-beta``).
     betas: tuple[str, ...] = ()
+    # Provider-side context editing (Anthropic ``context_management``).
+    context_management: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)

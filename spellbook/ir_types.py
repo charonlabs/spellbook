@@ -326,7 +326,9 @@ StopReason = Literal[
 ]
 
 ToolResultTTLTrigger = Literal["end_turn", "seq"]
-ToolResultTTLSource = Literal["auto", "manual", "repair"]
+# "server_clear": materialized at a prefix epoch because the provider's
+# server-side clearing had already removed it from the model's view.
+ToolResultTTLSource = Literal["auto", "manual", "repair", "server_clear"]
 RuntimeConfigNamespace = Literal[
     "tool_result_ttl",
     "debug_visibility",
@@ -361,6 +363,17 @@ class IRInputTransformation(BaseModel, frozen=True):
         return self.reason == "prefix_binding_mismatch"
 
 
+class IRContextEdit(BaseModel, frozen=True):
+    """A server-side context edit applied to this request (Anthropic
+    ``context_management.applied_edits``)."""
+
+    model_config = ConfigDict(extra="forbid")
+    type: str
+    cleared_tool_uses: int | None = None
+    cleared_thinking_turns: int | None = None
+    cleared_input_tokens: int | None = None
+
+
 class IRGeneration(BaseModel, frozen=True):
     model_config = ConfigDict(extra="forbid")
     time: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -370,6 +383,7 @@ class IRGeneration(BaseModel, frozen=True):
     stop_reason: StopReason
     usage: IRUsage | None
     input_transformations: list[IRInputTransformation] = Field(default_factory=list)
+    context_edits: list[IRContextEdit] = Field(default_factory=list)
 
     @property
     def tool_calls(self) -> list[IRToolCallBlock]:
