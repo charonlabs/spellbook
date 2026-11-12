@@ -31,6 +31,8 @@ from spellbook.ir_types import (
     IRSemanticBlockPin,
     IRSemanticBlockRange,
     IRSemanticBlockSummary,
+    IRProviderBlock,
+    IRSystemMessageBlock,
     IRThinkingBlock,
     IRTokenRangeCount,
     IRToolCallBlock,
@@ -550,12 +552,18 @@ class BlockManager:
 
     def _provider_role(self, block: IRBlock) -> str:
         match block:
-            case IRUserTextBlock() | IRImageBlock() | IRToolResultBlock():
+            case (
+                IRUserTextBlock()
+                | IRSystemMessageBlock()
+                | IRImageBlock()
+                | IRToolResultBlock()
+            ):
                 return "user"
             case (
                 IRAssistantTextBlock()
                 | IRRefusalBlock()
                 | IRThinkingBlock()
+                | IRProviderBlock()
                 | IRToolCallBlock()
             ):
                 return "assistant"

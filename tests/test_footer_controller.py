@@ -27,6 +27,7 @@ from spellbook.ir_types import (
     IRInboundMessage,
     IRRecord,
     IRSkillCatalog,
+    IRSystemMessageBlock,
     IRUserTextBlock,
 )
 from spellbook.recorder import Recorder
@@ -489,13 +490,17 @@ class TestFooterControllerRoundLifecycle:
 
         await lifecycle.before_round(ctx)
 
-        assert len(ctx.blocks) == 2
-        footer_block = ctx.blocks[-1]
-        assert isinstance(footer_block, IRUserTextBlock)
-        assert footer_block.origin == "system"
-        assert footer_block.text == "<spellbook>\nbeta\n---\nalpha\n</spellbook>"
-        assert ctx.blocks_this_round == [footer_block]
-        assert homunculus.integrated == [[footer_block]]
+        # Other minds' words stay user text; the harness speaks in a system
+        # message, placed last so it sits right before the model's turn.
+        assert len(ctx.blocks) == 3
+        external_block, harness_block = ctx.blocks[1], ctx.blocks[2]
+        assert isinstance(external_block, IRUserTextBlock)
+        assert external_block.origin == "system"
+        assert external_block.text == "<spellbook>\nalpha\n</spellbook>"
+        assert isinstance(harness_block, IRSystemMessageBlock)
+        assert harness_block.text == "<spellbook>\nbeta\n</spellbook>"
+        assert ctx.blocks_this_round == [external_block, harness_block]
+        assert homunculus.integrated == [[external_block, harness_block]]
 
         records = _read_records(transcript)
         drain_records = [r for r in records if isinstance(r, IRFooterDrainRecord)]
@@ -503,13 +508,12 @@ class TestFooterControllerRoundLifecycle:
         assert [f.key for f in drain_records[0].footers] == ["b", "a"]
 
         block_records = [r for r in records if isinstance(r, IRBlockRecord)]
-        assert len(block_records) == 1
-        written_block = block_records[0].event
-        assert isinstance(written_block, IRUserTextBlock)
-        assert written_block.origin == "system"
-        assert written_block.turn_id == "t1"
-        assert written_block.event_id is not None
-        assert written_block.text == "<spellbook>\nbeta\n---\nalpha\n</spellbook>"
+        assert [type(r.event) for r in block_records] == [
+            IRUserTextBlock,
+            IRSystemMessageBlock,
+        ]
+        assert all(r.event.turn_id == "t1" for r in block_records)
+        assert all(r.event.event_id is not None for r in block_records)
         injected = [
             event
             for event in debug.debug_events
@@ -517,7 +521,13 @@ class TestFooterControllerRoundLifecycle:
         ]
         assert len(injected) == 1
         content = cast(str, injected[0]["content"])
-        assert "```xml\n<spellbook>\nbeta\n---\nalpha\n</spellbook>\n```" in content
+        assert (
+            "```xml\n<spellbook>\nalpha\n</spellbook>\n<spellbook>\nbeta\n</spellbook>\n```"
+            in content
+        )
         metadata = cast(dict[str, object], injected[0]["metadata"])
-        assert metadata["rendered"] == "<spellbook>\nbeta\n---\nalpha\n</spellbook>"
+        assert (
+            metadata["rendered"]
+            == "<spellbook>\nalpha\n</spellbook>\n<spellbook>\nbeta\n</spellbook>"
+        )
         assert metadata["footer_keys"] == ["b", "a"]

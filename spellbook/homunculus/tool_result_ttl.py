@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
+from collections.abc import Collection
 from typing import TYPE_CHECKING, Literal, Sequence
 
 from spellbook.config import HomunculusConfig
@@ -305,8 +306,10 @@ class ToolResultTTLRegistry:
         )
         return state
 
-    def forget(self, block: IRToolResultBlock) -> ToolResultTTL:
-        """Collapse a tool result immediately and persist the manual TTL decision."""
+    def forget(
+        self, block: IRToolResultBlock, *, source: ToolResultTTLSource = "manual"
+    ) -> ToolResultTTL:
+        """Collapse a tool result immediately and persist the TTL decision."""
         existing = self._ttls.get(block.call_id)
         if existing is not None and existing.remaining <= 0:
             return existing
@@ -340,7 +343,7 @@ class ToolResultTTLRegistry:
             call_id=block.call_id,
             replace_content=replace_content,
             ttl=0,
-            source="manual",
+            source=source,
             output_ref=output_ref,
         )
 
@@ -370,13 +373,24 @@ class ToolResultTTLRegistry:
         )
         return any_newly_expired
 
-    def collapse_blocks(self, blocks: Sequence[IRBlock]) -> list[IRBlock]:
+    def collapse_blocks(
+        self, blocks: Sequence[IRBlock], *, only: Collection[str] | None = None
+    ) -> list[IRBlock]:
+        """Collapse expired tool results. ``only`` restricts collapsing to the
+        given call ids (the set a prefix epoch materialized)."""
         if not self._ttls:
             return list(blocks)
-        return [self._collapse_block(block) for block in blocks]
+        return [self._collapse_block(block, only=only) for block in blocks]
+
+    def expired_call_ids(self) -> set[str]:
+        return {call_id for call_id, s in self._ttls.items() if s.remaining <= 0}
 
     def status_for_block(
-        self, block: IRToolResultBlock, *, current_turn: int
+        self,
+        block: IRToolResultBlock,
+        *,
+        current_turn: int,
+        rendered_collapsed: Collection[str] | None = None,
     ) -> ToolResultTTLStatus:
         content = tool_result_ttl_content(
             block,
@@ -391,6 +405,30 @@ class ToolResultTTLRegistry:
         state = self._ttls.get(block.call_id)
         if state is not None:
             age_turns = max(0, current_turn - state.delivered_turn)
+            if (
+                state.remaining <= 0
+                and rendered_collapsed is not None
+                and block.call_id not in rendered_collapsed
+            ):
+                # Expired, but the context is append-only until the next prefix
+                # epoch: it still renders (and costs) in full until then.
+                return ToolResultTTLStatus(
+                    call_id=block.call_id,
+                    tool=block.tool,
+                    label=label,
+                    chars=chars,
+                    lines=lines,
+                    kind="pending",
+                    status="expired; collapses at your next Sleep",
+                    images=image_count,
+                    image_bytes=image_bytes,
+                    image_refs=image_refs,
+                    output_ref=state.output_ref,
+                    delivered_turn=state.delivered_turn,
+                    age_turns=age_turns,
+                    remaining=state.remaining,
+                    trigger=state.trigger,
+                )
             if state.remaining <= 0:
                 return ToolResultTTLStatus(
                     call_id=block.call_id,
@@ -508,11 +546,15 @@ class ToolResultTTLRegistry:
             image_refs=image_refs,
         )
 
-    def _collapse_block(self, block: IRBlock) -> IRBlock:
+    def _collapse_block(
+        self, block: IRBlock, *, only: Collection[str] | None = None
+    ) -> IRBlock:
         if not isinstance(block, IRToolResultBlock):
             return block
         state = self._ttls.get(block.call_id)
         if state is None or state.remaining > 0:
+            return block
+        if only is not None and block.call_id not in only:
             return block
         return block.model_copy(
             update={"content": [IRToolTextBlock(text=state.replace_content)]}

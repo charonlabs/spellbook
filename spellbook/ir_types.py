@@ -16,6 +16,7 @@ these and sees them via their own path. Further investigation warranted before w
 
 from datetime import datetime, timezone
 from pathlib import Path
+from collections.abc import Sequence
 from typing import Annotated, Any, Literal, Self
 from uuid import uuid4
 
@@ -33,6 +34,43 @@ class IRUserTextBlock(BaseModel, frozen=True):
     origin: Literal["human", "conduit", "system", "memory"]
 
     text: str
+
+
+class IRSystemMessageBlock(BaseModel, frozen=True):
+    """The harness speaking in its own voice, mid-conversation.
+
+    Rendered as a ``role: "system"`` message where the provider and model
+    support it (and only where the API allows one: right after a user turn,
+    before an assistant turn). A system message is not a turn boundary, so
+    footers sent this way don't fragment the model's tool loop into turns.
+    Everywhere else it renders as user-turn text, exactly like a classic
+    footer. Never carries other minds' words — those stay user text."""
+
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["system_message"] = "system_message"
+    time: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    turn_id: str | None = None
+    event_id: str | None = None
+    origin: Literal["system"] = "system"
+
+    text: str
+
+
+def system_messages_as_user_text(blocks: Sequence["IRBlock"]) -> list["IRBlock"]:
+    """Render harness system messages as classic footer text, for providers
+    and surfaces without mid-conversation system messages."""
+    return [
+        IRUserTextBlock(
+            text=block.text,
+            origin="system",
+            time=block.time,
+            turn_id=block.turn_id,
+            event_id=block.event_id,
+        )
+        if isinstance(block, IRSystemMessageBlock)
+        else block
+        for block in blocks
+    ]
 
 
 class IRAssistantTextBlock(BaseModel, frozen=True):
@@ -159,6 +197,34 @@ class IRThinkingBlock(BaseModel, frozen=True):
 
     text: str = ""
     signature: str = ""
+    # Context tokens this block occupies when sent back to its provider, as
+    # reported at generation time (Anthropic: usage thinking_tokens; measured to
+    # match count_tokens within the per-block framing). Token counting adds this
+    # instead of sending the block: a signed block can only be counted inside
+    # the exact prefix that produced it, which slice counts never reproduce.
+    tokens: int | None = None
+
+
+class IRProviderBlock(BaseModel, frozen=True):
+    """Provider-native assistant content Spellbook doesn't model, kept verbatim.
+
+    Anthropic's ``redacted_thinking`` is the load-bearing case: it is part of
+    the signed thinking chain, so dropping one opens a gap that invalidates
+    every later thinking block. Unknown future block types land here too
+    instead of vanishing. ``raw`` is the block exactly as the provider returned
+    it (no added defaults) and is sent back unchanged; other providers skip it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["provider"] = "provider"
+    time: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    turn_id: str | None = None
+    event_id: str | None = None
+    origin: Literal["model"] = "model"
+
+    provider: str
+    kind: str
+    raw: dict[str, Any]
 
 
 class IRToolCallBlock(BaseModel, frozen=True):
@@ -204,10 +270,12 @@ class IRToolResultBlock(BaseModel, frozen=True):
 
 IRBlock = Annotated[
     IRUserTextBlock
+    | IRSystemMessageBlock
     | IRAssistantTextBlock
     | IRRefusalBlock
     | IRImageBlock
     | IRThinkingBlock
+    | IRProviderBlock
     | IRToolCallBlock
     | IRToolResultBlock,
     Field(discriminator="type"),
@@ -297,15 +365,52 @@ StopReason = Literal[
 ]
 
 ToolResultTTLTrigger = Literal["end_turn", "seq"]
-ToolResultTTLSource = Literal["auto", "manual", "repair"]
+# "server_clear": materialized at a prefix epoch because the provider's
+# server-side clearing had already removed it from the model's view.
+ToolResultTTLSource = Literal["auto", "manual", "repair", "server_clear"]
 RuntimeConfigNamespace = Literal[
     "tool_result_ttl",
     "debug_visibility",
     "hearth",
     "refusal_rendering",
+    "provider_recovery",
 ]
-RuntimeConfigSource = Literal["model", "operator"]
+# "runtime": the harness itself acted (e.g. a provider recovery), neither the
+# entity nor an operator.
+RuntimeConfigSource = Literal["model", "operator", "runtime"]
 RuntimeConfigValue = int | bool | str
+
+
+class IRInputTransformation(BaseModel, frozen=True):
+    """A change the provider made to the request before the model read it.
+
+    Anthropic reports these for thinking blocks it dropped or let through
+    despite a failed prefix check (``input_transformations`` under the
+    ``thinking-binding-controls`` beta). ``type`` and ``reason`` stay open
+    strings: the provider adds values over time, and an unknown one is still
+    worth recording verbatim."""
+
+    model_config = ConfigDict(extra="forbid")
+    type: str
+    path: str | None = None
+    reason: str | None = None
+
+    @property
+    def is_prefix_mismatch(self) -> bool:
+        """True when an earlier part of the conversation changed under a
+        signed thinking block — the edit class the epoch design eliminates."""
+        return self.reason == "prefix_binding_mismatch"
+
+
+class IRContextEdit(BaseModel, frozen=True):
+    """A server-side context edit applied to this request (Anthropic
+    ``context_management.applied_edits``)."""
+
+    model_config = ConfigDict(extra="forbid")
+    type: str
+    cleared_tool_uses: int | None = None
+    cleared_thinking_turns: int | None = None
+    cleared_input_tokens: int | None = None
 
 
 class IRGeneration(BaseModel, frozen=True):
@@ -316,6 +421,8 @@ class IRGeneration(BaseModel, frozen=True):
     blocks: list[IRBlock]
     stop_reason: StopReason
     usage: IRUsage | None
+    input_transformations: list[IRInputTransformation] = Field(default_factory=list)
+    context_edits: list[IRContextEdit] = Field(default_factory=list)
 
     @property
     def tool_calls(self) -> list[IRToolCallBlock]:
@@ -741,6 +848,74 @@ class IRRuntimeConfigRecord(BaseModel, frozen=True):
     turn_id: str
 
 
+# Why a tool surface was recorded: the first frame of a new session, a baseline
+# for a transcript that predates these records, an adopted code change on
+# resume (legacy prefix policy), or a refresh at a prefix epoch.
+ToolSurfaceReason = Literal["session_start", "baseline", "resume_refresh", "epoch"]
+
+
+class IRToolSurfaceRecord(BaseModel, frozen=True):
+    """The exact provider-shaped tool schemas the session is framed with.
+
+    Tool schemas are part of the prefix signed thinking is bound to, and they
+    are rendered from code + description files, so a deploy changes them.
+    Recording them lets resume replay the frame byte-for-byte instead of
+    re-rendering it; the latest record is the active frame."""
+
+    model_config = ConfigDict(extra="forbid")
+    session_id: str
+    ir: Literal["tool_surface"] = "tool_surface"
+    time: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    provider: str
+    schemas: list[dict[str, Any]]
+    reason: ToolSurfaceReason
+    turn: int
+    turn_id: str
+
+
+# Why a prefix epoch happened. "session_start"/"policy_adopted" take the first
+# snapshot without changing what renders; "sleep"/"forced_sleep" land the
+# Sleep frontier plus every edit queued since the last epoch.
+PrefixEpochReason = Literal["session_start", "policy_adopted", "sleep", "forced_sleep"]
+
+
+class IRBlockRenderState(BaseModel, frozen=True):
+    """How one semantic block renders to the provider during an epoch."""
+
+    model_config = ConfigDict(extra="forbid")
+    block_id: str
+    mode: SemanticBlockMode
+    facet_pins: list[IRSemanticBlockPin] = Field(default_factory=list)
+
+
+class IRPrefixEpochRecord(BaseModel, frozen=True):
+    """A prefix epoch: the only moment the provider-facing context may change
+    anywhere but its end (``prefix_policy="epoch"``).
+
+    Between epochs the context is append-only: TTL expiry, Forget and facet
+    pins update canonical state at once but render at the next epoch. A
+    ``requested`` record (written when a Sleep lands) survives a crash so the
+    epoch is still taken on resume; a ``taken`` record carries the snapshot
+    rendering follows until the next one.
+
+    ``thinking_horizon`` is a context-block index: thinking recorded before it
+    is never sent again (removing thinking from the start of the chain is the
+    one removal signed thinking allows)."""
+
+    model_config = ConfigDict(extra="forbid")
+    session_id: str
+    ir: Literal["prefix_epoch"] = "prefix_epoch"
+    time: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    epoch_id: str = Field(default_factory=lambda: f"epoch_{uuid4().hex}")
+    phase: Literal["requested", "taken"]
+    reason: PrefixEpochReason
+    thinking_horizon: int = 0
+    collapsed_call_ids: list[str] = Field(default_factory=list)
+    block_render: list[IRBlockRenderState] = Field(default_factory=list)
+    turn: int
+    turn_id: str
+
+
 class IRConfigOverrideRecord(BaseModel, frozen=True):
     model_config = ConfigDict(extra="forbid")
     session_id: str
@@ -903,6 +1078,8 @@ IRRecord = Annotated[
     | IRBlockRecord
     | IRToolResultTTLRecord
     | IRRuntimeConfigRecord
+    | IRToolSurfaceRecord
+    | IRPrefixEpochRecord
     | IRConfigOverrideRecord
     | IRFooterQueueRecord
     | IRFooterDrainRecord

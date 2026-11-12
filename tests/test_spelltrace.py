@@ -411,3 +411,55 @@ def test_entity_falls_back_to_session_directory(tmp_path: Path) -> None:
     assert tracer is not None
     assert tracer.identity.entity == "meta-claude"
     tracer.writer.close()
+
+
+@pytest.mark.asyncio
+async def test_input_transformations_land_in_response_meta(
+    tmp_path: Path, writer: TraceWriter
+) -> None:
+    from spellbook.ir_types import IRInputTransformation
+
+    tracer = CallTracer(identity=_identity(), writer=writer, turn_idx=lambda: 1)
+    final = _generation().model_copy(
+        update={
+            "input_transformations": [
+                IRInputTransformation(
+                    type="thinking_mismatch_allowed",
+                    path="messages.1.content.0",
+                    reason="prefix_binding_mismatch",
+                )
+            ]
+        }
+    )
+    backend = _Backend([_Stream([IRStreamTextDeltaEvent(text="o")], final)])
+    gen = _generator(tmp_path, backend, tracer)
+    await gen.run(
+        [IRUserTextBlock(text="hi", origin="human")], CancelToken(), RoundLifecycle()
+    )
+    writer.flush()
+
+    [row] = _rows(writer.path)
+    meta = json.loads(row["response_meta"])
+    assert meta["input_transformations"] == [
+        {
+            "type": "thinking_mismatch_allowed",
+            "path": "messages.1.content.0",
+            "reason": "prefix_binding_mismatch",
+        }
+    ]
+    assert json.loads(row["request_meta"])["betas"] == []
+
+
+@pytest.mark.asyncio
+async def test_clean_response_meta_has_no_transformations_key(
+    tmp_path: Path, writer: TraceWriter
+) -> None:
+    tracer = CallTracer(identity=_identity(), writer=writer, turn_idx=lambda: 1)
+    backend = _Backend([_Stream([IRStreamTextDeltaEvent(text="o")], _generation())])
+    gen = _generator(tmp_path, backend, tracer)
+    await gen.run(
+        [IRUserTextBlock(text="hi", origin="human")], CancelToken(), RoundLifecycle()
+    )
+    writer.flush()
+    [row] = _rows(writer.path)
+    assert "input_transformations" not in json.loads(row["response_meta"])

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from spellbook.config import Provider, SpellbookConfig
+from spellbook.server_clearing import server_tool_clearing_for
 
 from .anthropic import AnthropicBackend
 from .local import LocalBackend
@@ -23,7 +24,10 @@ def build_backend(config: SpellbookConfig) -> ModelBackend:
     """Construct the model backend for a Spellbook config."""
     match config.provider:
         case "anthropic":
-            return AnthropicBackend()
+            return AnthropicBackend(
+                drop_mismatched_thinking=config.prefix_policy == "epoch",
+                server_tool_clearing=server_tool_clearing_for(config),
+            )
         case "openai":
             return OpenAIBackend()
         case "local":

@@ -70,6 +70,15 @@ class RequestSurfaceBuilder:
         self._effort = effort
         self._block_projector = block_projector or (lambda blocks: list(blocks))
 
+    @property
+    def tool_schemas(self) -> list[dict[str, Any]]:
+        return list(self._tool_schemas)
+
+    def set_tool_schemas(self, tool_schemas: list[dict[str, Any]]) -> None:
+        """Swap the frame's tools. Only at a prefix epoch (or the legacy policy):
+        tool schemas are part of the signed-thinking prefix."""
+        self._tool_schemas = list(tool_schemas)
+
     def build(self, blocks: Sequence[IRBlock]) -> RequestSurface:
         """Build a ``RequestSurface`` from this builder's config + the given messages."""
         system = self._system_provider()
@@ -112,6 +121,7 @@ class RequestSurfaceBuilder:
         tool_registry: ToolRegistry,
         fork_config: ForkConfig | None = None,
         block_projector: Callable[[Sequence[IRBlock]], list[IRBlock]] | None = None,
+        tool_schemas: list[dict[str, Any]] | None = None,
     ) -> "RequestSurfaceBuilder":
         """Build a live surface builder that delegates to a model backend.
 
@@ -130,7 +140,11 @@ class RequestSurfaceBuilder:
         return cls(
             model=config.model,
             system_provider=lambda: config.system_prompt,
-            tool_schemas=backend.build_tool_schemas(tool_registry),
+            # An explicit frame (the session's recorded tool surface) wins over
+            # a fresh render: schemas are part of the signed-thinking prefix.
+            tool_schemas=tool_schemas
+            if tool_schemas is not None
+            else backend.build_tool_schemas(tool_registry),
             backend=backend,
             max_output_tokens=config.max_output_tokens,
             effort=config.effort,

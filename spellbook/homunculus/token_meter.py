@@ -7,6 +7,8 @@ from spellbook.ir_types import (
     IRBlock,
     IRImageBlock,
     IRRefusalBlock,
+    IRProviderBlock,
+    IRSystemMessageBlock,
     IRThinkingBlock,
     IRTokenPrefixCount,
     IRTokenRangeCount,
@@ -250,15 +252,20 @@ class TokenMeter:
                         repaired.append(IRUserTextBlock(text=".", origin="human"))
                     pending[block.call_id] = block.tool
                     repaired.append(block)
-                case IRAssistantTextBlock() | IRRefusalBlock() | IRThinkingBlock():
+                case (
+                    IRAssistantTextBlock()
+                    | IRRefusalBlock()
+                    | IRThinkingBlock()
+                    | IRProviderBlock()
+                ):
                     if not repaired:
                         repaired.append(IRUserTextBlock(text=".", origin="human"))
                     repaired.append(block)
-                case IRUserTextBlock() | IRImageBlock():
+                case IRUserTextBlock() | IRSystemMessageBlock() | IRImageBlock():
                     repaired.append(block)
 
         if not pending:
-            if isinstance(repaired[-1], IRThinkingBlock):
+            if isinstance(repaired[-1], IRThinkingBlock | IRProviderBlock):
                 repaired.append(IRAssistantTextBlock(text=".", origin="model"))
             return repaired
 

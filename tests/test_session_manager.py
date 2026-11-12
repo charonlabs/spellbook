@@ -48,6 +48,7 @@ from spellbook.ir_types import (
     IRToolResultBlock,
     IRToolTextBlock,
     IRUsage,
+    IRSystemMessageBlock,
     IRUserTextBlock,
     StopReason,
 )
@@ -1746,7 +1747,7 @@ class TestBuildResumeBehavior:
         assert len(gen.calls_seen) == 1
         seen_blocks = gen.calls_seen[0]
         assert len(seen_blocks) == 2
-        assert isinstance(seen_blocks[1], IRUserTextBlock)
+        assert isinstance(seen_blocks[1], IRSystemMessageBlock)
         assert seen_blocks[1].origin == "system"
         assert "Skill catalog updated:" in seen_blocks[1].text
         assert "<name>compose</name>" in seen_blocks[1].text
@@ -1903,6 +1904,7 @@ class TestBuildResumeBehavior:
         assert len(seen_blocks) == 2
         assert isinstance(seen_blocks[0], IRUserTextBlock)
         assert seen_blocks[0].text == "hello after resume"
+        # A conduit footer carries another mind's words: it stays user text.
         assert isinstance(seen_blocks[1], IRUserTextBlock)
         assert seen_blocks[1].origin == "system"
         assert seen_blocks[1].text == "<spellbook>\nrestored footer\n</spellbook>"
@@ -2208,7 +2210,7 @@ class TestBuildResumeBehavior:
         assert len(backend.blocks_seen[0]) == 2
         assert isinstance(backend.blocks_seen[0][0], IRUserTextBlock)
         assert backend.blocks_seen[0][0].text == "Start the scene."
-        assert isinstance(backend.blocks_seen[0][1], IRUserTextBlock)
+        assert isinstance(backend.blocks_seen[0][1], IRSystemMessageBlock)
         assert backend.blocks_seen[0][1].origin == "system"
         assert "<spellbook>" in backend.blocks_seen[0][1].text
         assert "Ambient custom-surface note." in backend.blocks_seen[0][1].text
@@ -2253,7 +2255,7 @@ class TestBuildResumeBehavior:
 
         assert len(backend.blocks_seen) == 1
         assert len(backend.blocks_seen[0]) == 2
-        assert isinstance(backend.blocks_seen[0][1], IRUserTextBlock)
+        assert isinstance(backend.blocks_seen[0][1], IRSystemMessageBlock)
         assert backend.blocks_seen[0][1].origin == "system"
         assert "Skill catalog updated:" in backend.blocks_seen[0][1].text
         assert "<name>compose</name>" in backend.blocks_seen[0][1].text

@@ -6,6 +6,7 @@ from typing import Literal, Protocol
 from uuid import uuid4
 
 from spellbook.backends import build_backend
+from spellbook.backends.model_backend import ProviderRecovery, sticky_recovery_keys
 from spellbook.custom import CustomSurface
 from spellbook.debug_visibility import (
     DebugEmitter,
@@ -17,7 +18,7 @@ from spellbook.footer import (
 )
 from spellbook.fork import ForkConfig, ForkRunner
 from spellbook.hearth import HearthSettings
-from spellbook.ir_types import IRInboundMessage, IRSkillCatalog
+from spellbook.ir_types import IRInboundMessage, IRPrefixEpochRecord, IRSkillCatalog
 from spellbook.loop import run_loop
 from spellbook.nursery import Nursery
 from spellbook.rehydrator import Rehydrator
@@ -41,6 +42,13 @@ from spellbook.slash_commands import SlashCommandHandler, parse_slash_command_me
 from spellbook.skills.manager import SkillManager, SkillManagerRoundLifecycle
 from spellbook.system_response import SystemResponse
 from spellbook.surface_builder import RequestSurfaceBuilder
+from spellbook.server_clearing import server_tool_clearing_for
+from spellbook.tool_surface import (
+    TOOL_SURFACE_FOOTER_KEY,
+    diff_tool_schemas,
+    footer_already_queued,
+    resolve_tool_surface,
+)
 from spellbook.timekeeper import (
     Timekeeper,
     TimekeeperRoundLifecycle,
@@ -191,6 +199,9 @@ class SessionManager:
             self.cancel_token = None
             await self.session_lifecycle.on_turn_ended(self._ctx, loop_result, turn_id)
             await self._run_forced_sleep_if_needed()
+            # A Sleep that landed during the turn (or the forced floor just
+            # now) re-renders the provider context here, between turns.
+            self.homunculus.take_pending_epoch()
 
     async def _run_forced_sleep_if_needed(self) -> None:
         """Execute the 95% frontier floor only after the active turn has ended."""
@@ -378,6 +389,9 @@ class SessionManager:
             breadcrumb.git_state,
         )
         backend = build_backend(config)
+        restore_recoveries = getattr(backend, "restore_recoveries", None)
+        if restore_recoveries is not None:
+            restore_recoveries(sticky_recovery_keys(rehydrated.runtime_config_updates))
         transcript_refusal_policy = refusal_policy_from_runtime_config_records(
             rehydrated.runtime_config_updates
         )
@@ -387,12 +401,20 @@ class SessionManager:
             or DEFAULT_REFUSAL_RENDER_POLICY
         )
         refusal_renderer = RefusalRenderer(active_refusal_policy)
+        tool_surface = resolve_tool_surface(
+            provider=config.provider,
+            current=backend.build_tool_schemas(tool_registry),
+            frozen=rehydrated.tool_surface,
+            policy=config.prefix_policy,
+            is_new_session=not is_resume,
+        )
         surface_builder = RequestSurfaceBuilder.from_config(
             backend=backend,
             config=config,
             tool_registry=tool_registry,
             fork_config=fork_config,
             block_projector=refusal_renderer.project_surface,
+            tool_schemas=tool_surface.schemas,
         )
         token_counter = backend.build_token_counter(
             config=config, surface_builder=surface_builder
@@ -416,6 +438,22 @@ class SessionManager:
             else rehydrated.in_progress_turn,
             seq=(rehydrated.last_seq + 1) if rehydrated.last_seq is not None else 0,
         )
+        if tool_surface.record_reason is not None:
+            recorder.write_tool_surface(
+                provider=config.provider,
+                schemas=tool_surface.schemas,
+                reason=tool_surface.record_reason,
+            )
+        tool_surface_footer = tool_surface.footer_text
+        if tool_surface_footer is not None and not footer_already_queued(
+            rehydrated.records, key=TOOL_SURFACE_FOOTER_KEY, text=tool_surface_footer
+        ):
+            footer_controller.queue_footer(
+                text=tool_surface_footer,
+                footer_type="notif",
+                source="runtime",
+                key=TOOL_SURFACE_FOOTER_KEY,
+            )
         if rehydrated.config_override_disclosure_footer is not None:
             recorder.queue_footer(rehydrated.config_override_disclosure_footer)
         # SpellTrace disclosure: if wire tracing is active, tell the entity
@@ -484,8 +522,38 @@ class SessionManager:
             enable_block_detection=profile.block_detection,
             sleep_enabled=config.sleep_enabled,
             analysis_projector=refusal_renderer.project_analysis,
+            prefix_policy=config.prefix_policy,
+            server_tool_clearing=server_tool_clearing_for(config),
         )
         await homunculus.rehydrate(rehydrated)
+
+        def _refresh_tool_surface_at_epoch(record: IRPrefixEpochRecord) -> None:
+            # A Sleep epoch rewrites the prefix anyway: the moment to adopt
+            # tool definitions that changed in code since the frame froze.
+            if record.reason not in ("sleep", "forced_sleep"):
+                return
+            current = backend.build_tool_schemas(tool_registry)
+            framed = surface_builder.tool_schemas
+            if current == framed:
+                return
+            surface_builder.set_tool_schemas(current)
+            recorder.write_tool_surface(
+                provider=config.provider, schemas=current, reason="epoch"
+            )
+            diff = diff_tool_schemas(framed, current)
+            if not diff.empty:
+                footer_controller.queue_footer(
+                    text=(
+                        "Your tool definitions were refreshed at this Sleep: "
+                        f"{diff.describe()}."
+                    ),
+                    footer_type="notif",
+                    source="runtime",
+                    key=TOOL_SURFACE_FOOTER_KEY,
+                )
+
+        homunculus.add_epoch_listener(_refresh_tool_surface_at_epoch)
+        homunculus.start_epochs()
         should_manage_skills = profile.should_discover_skills(
             custom_surface.include_tool_categories
             if custom_surface is not None
@@ -538,11 +606,29 @@ class SessionManager:
             comp_round_lifecycle.add_pre(pre_round_lifecycle)
         if post_round_lifecycle:
             comp_round_lifecycle.add_post(post_round_lifecycle)
+
+        def _on_provider_recovery(recovery: ProviderRecovery) -> None:
+            if recovery.sticky_key is not None:
+                recorder.write_runtime_config(
+                    namespace="provider_recovery",
+                    updates={recovery.sticky_key: True},
+                    effective={recovery.sticky_key: True},
+                    source="runtime",
+                )
+            if recovery.disclosure is not None:
+                footer_controller.queue_footer(
+                    text=recovery.disclosure,
+                    footer_type="notif",
+                    source="runtime",
+                    key=f"provider_recovery:{recovery.reason}",
+                )
+
         generator = Generator(
             backend=backend,
             config=config,
             surface_builder=surface_builder,
             tracer=call_tracer,
+            on_recovery=_on_provider_recovery,
         )
         executor = Executor(
             config=config,

@@ -28,7 +28,13 @@ from spellbook.config import SpellbookConfig
 from spellbook.surface_builder import RequestSurfaceBuilder
 
 from ..cancel_token import CancelToken
-from ..ir_types import IRBlock, IRGeneration, IRStreamEvent, StopReason
+from ..ir_types import (
+    IRBlock,
+    IRGeneration,
+    IRRuntimeConfigRecord,
+    IRStreamEvent,
+    StopReason,
+)
 from ..tools.registry import ToolRegistry
 
 
@@ -44,6 +50,40 @@ class RequestSurface:
     output_config: dict[str, Any] | None = None
     cache_control: dict[str, Any] | None = None
     max_output_tokens: int = 128_000
+    # Provider beta flags this request needs (Anthropic: ``anthropic-beta``).
+    betas: tuple[str, ...] = ()
+    # Provider-side context editing (Anthropic ``context_management``).
+    context_management: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderRecovery:
+    """A provider-specific way to retry a request the provider rejected.
+
+    ``surface`` is the request to retry with. When ``sticky_key`` is set the
+    backend keeps applying the fix to every later request, and the session
+    persists the key so it survives a restart. ``disclosure`` is what the
+    entity is told, in plain words, about what the fix changed for it."""
+
+    surface: RequestSurface
+    reason: str
+    sticky_key: str | None = None
+    disclosure: str | None = None
+    retry_after_seconds: float = 0.0
+
+
+PROVIDER_RECOVERY_NAMESPACE = "provider_recovery"
+
+
+def sticky_recovery_keys(records: Sequence[IRRuntimeConfigRecord]) -> list[str]:
+    """Sticky recoveries an earlier run persisted (latest value per key wins)."""
+    active: dict[str, bool] = {}
+    for record in records:
+        if record.namespace != PROVIDER_RECOVERY_NAMESPACE:
+            continue
+        for key, value in record.updates.items():
+            active[key] = bool(value)
+    return [key for key, on in active.items() if on]
 
 
 class TokenCounter(Protocol):
@@ -126,6 +166,19 @@ class ModelBackend(Protocol):
     ) -> list[dict[str, Any]]:
         """Generate provider-specific tool schemas from the registry."""
         ...
+
+    def recover_from_error(
+        self, surface: RequestSurface, exc: BaseException
+    ) -> ProviderRecovery | None:
+        """Offer a one-shot retry for an error the provider can work around.
+
+        Default: no recovery. Implementations must return ``None`` for anything
+        they don't specifically recognise."""
+        return None
+
+    def restore_recoveries(self, sticky_keys: Sequence[str]) -> None:
+        """Re-apply sticky recoveries persisted by an earlier run."""
+        return None
 
     def build_token_counter(
         self, config: SpellbookConfig, surface_builder: RequestSurfaceBuilder

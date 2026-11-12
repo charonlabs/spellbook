@@ -282,12 +282,19 @@ class TraceWriter:
             "output_config": surface.output_config,
             "cache_control": surface.cache_control,
             "max_output_tokens": surface.max_output_tokens,
+            **(
+                {"context_management": surface.context_management}
+                if surface.context_management is not None
+                else {}
+            ),
         }
         raw = _dumps(request).encode("utf-8")
         request_meta = {
             "thinking": surface.thinking,
             "output_config": surface.output_config,
             "cache_control": surface.cache_control,
+            "betas": list(surface.betas),
+            "context_management": surface.context_management,
             "max_output_tokens": surface.max_output_tokens,
         }
         conn.execute(
@@ -420,6 +427,26 @@ class TraceCall:
                 "model": generation.model,
                 "block_kinds": kinds,
                 "tool_calls": [call.tool for call in generation.tool_calls],
+                **(
+                    {
+                        "input_transformations": [
+                            item.model_dump(exclude_none=True)
+                            for item in generation.input_transformations
+                        ]
+                    }
+                    if generation.input_transformations
+                    else {}
+                ),
+                **(
+                    {
+                        "context_edits": [
+                            item.model_dump(exclude_none=True)
+                            for item in generation.context_edits
+                        ]
+                    }
+                    if generation.context_edits
+                    else {}
+                ),
             },
         )
 
