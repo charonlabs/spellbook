@@ -482,3 +482,21 @@ So the manual breakpoint is only consulted at chunk events. In between, the auto
 - everything before the frontier is preserved.
 
 Implementation note: move the parked breakpoint to the new frontier after each chunk event. If it stays put, the next chunk event also rewrites the interleaved text and thinking between the old and new frontier.
+
+---
+
+## Addendum 4 — findings while building (2026-11-12, branch `feat/signed-thinking-v2`)
+
+1. **Thinking costs exactly its `thinking_tokens` in input.** A historical block counted 1,649 tokens against a reported 1,647 (+2 framing). Token counting therefore never sends signed thinking: it records each block's cost from usage at generation time (1a). Including `system`/`tools` alone would have fixed only prefix counts; slices would still fail.
+
+2. **The warning request is broken, not merely noisy.** At T=20, uncleared == T failed 4/4 with an opaque 400 on the first cycle, and 6/7 more across request shapes. The fix: send **(T+1, K+1)** for exactly that request.
+   - The chunk size is unchanged, so the cleared set is identical. Probed: cleared 13 of 13, full cache read, zero write.
+   - No notice is injected. Probed: 4/4 at n=0, 1/1 at n=1.
+
+   The preemptive note was retired, since no notice ever appears now. Spellbook never sends that request.
+
+3. **Short results are invisible to server clearing.** An all-text result of 1–46 characters (summed across text blocks) is neither counted nor cleared; 47+ is counted. Empty results and results with images are counted. Found by count_tokens bisection. `ServerToolClearing.counted_calls` applies the same rule; otherwise the frontier and the shift would use the wrong count.
+
+4. **The first draft of the weekly probe was vacuous**: its pages were under 47 characters, so the server never counted them. It now uses 120-character pages. First live run: A MATCH (shifted warning request succeeded through the full v2 stack), B MATCH (wording unchanged).
+
+5. **Enabling epoch for an entity:** `POST /config-override {"prefix_policy": "epoch"}` takes effect at the next resume. That resume takes a `policy_adopted` baseline (keeping all thinking) and discloses it to the entity. The policy also turns on `drop_block`, server clearing, and the frozen tool frame.
