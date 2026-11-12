@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlsplit, urlunsplit
@@ -151,7 +152,8 @@ class ShowInput(BaseModel):
         default=None,
         description=(
             "file: the file to show (required). diff: limit the diff to this "
-            "path. image: the image file to show (required)."
+            "path; it may live in any repo or worktree, and the diff runs in "
+            "that repo. image: the image file to show (required)."
         ),
     )
     highlight_lines: list[int] | None = Field(
@@ -338,26 +340,25 @@ async def _show_diff(meta: ToolMetadata, input: ShowInput) -> ShowResult:
         raise ToolError(f"Invalid ref: {input.ref!r}")
     ref = input.ref.strip() if input.ref is not None else None
 
-    code, _, _ = await _git(meta.cwd, "rev-parse", "--is-inside-work-tree")
-    if code != 0:
-        raise ToolError(f"{meta.cwd} is not inside a git repository.")
+    repo = await _resolve_diff_repo(meta, input.path)
+    pathspec = repo.pathspec
 
     patch = ""
     untracked = False
-    if input.path is not None and ref is None and not input.staged:
-        untracked = await _is_untracked(meta.cwd, input.path)
+    if pathspec is not None and ref is None and not input.staged:
+        untracked = await _is_untracked(repo.root, pathspec)
     if untracked:
         # Plain `git diff` is silent about new files; diff against nothing.
-        assert input.path is not None
+        assert pathspec is not None
         code, patch, stderr = await _git(
-            meta.cwd,
+            repo.root,
             "diff",
             "--no-color",
             "--no-ext-diff",
             "--no-index",
             "--",
             "/dev/null",
-            input.path,
+            pathspec,
         )
         if code not in (0, 1):  # --no-index exits 1 when files differ
             raise ToolError(f"git diff failed: {stderr.strip() or f'exit {code}'}")
@@ -368,13 +369,13 @@ async def _show_diff(meta: ToolMetadata, input: ShowInput) -> ShowResult:
         if ref is not None:
             args.append(ref)
         args.append("--")
-        if input.path is not None:
-            args.append(input.path)
-        code, patch, stderr = await _git(meta.cwd, *args)
+        if pathspec is not None:
+            args.append(pathspec)
+        code, patch, stderr = await _git(repo.root, *args)
         if code != 0:
             raise ToolError(f"git diff failed: {stderr.strip() or f'exit {code}'}")
 
-    target = _describe_diff_target(input, ref)
+    target = _describe_diff_target(input, ref, repo)
     if not patch.strip():
         raise ToolError(f"No changes to show for {target}.")
     if len(patch) > MAX_DIFF_CHARS:
@@ -438,8 +439,66 @@ async def _is_untracked(cwd: Path, path: str) -> bool:
     return code == 0 and bool(out.strip()) and (cwd / path).is_file()
 
 
-def _describe_diff_target(input: ShowInput, ref: str | None) -> str:
-    scope = input.path or "the working tree"
+@dataclass(frozen=True)
+class _DiffRepo:
+    """Where a diff runs: the work tree that owns ``path`` (else the cwd's)."""
+
+    root: Path  # work-tree toplevel; every git call runs from here
+    pathspec: str | None  # ``path`` relative to ``root`` (None = whole tree)
+    foreign: bool  # True when ``root`` isn't the entity's own repo
+
+
+async def _resolve_diff_repo(meta: ToolMetadata, raw_path: str | None) -> _DiffRepo:
+    """Find the repo a diff belongs to.
+
+    Without ``path`` that's the repo around the entity's cwd. With ``path``
+    it's the repo containing that path — which may be a different repo or
+    worktree entirely (``~/code/other-checkout``), so cross-repo diffs work.
+    The nearest existing directory anchors the lookup, so a deleted file
+    still resolves to its repo. Only the anchor is symlink-resolved; the
+    leaf stays as written so a tracked symlink diffs as itself.
+    """
+    if raw_path is None:
+        root = await _toplevel(meta.cwd)
+        if root is None:
+            raise ToolError(f"{meta.cwd} is not inside a git repository.")
+        return _DiffRepo(root=root, pathspec=None, foreign=False)
+
+    target = _resolve_path(meta, raw_path)
+    anchor = target if target.is_dir() else target.parent
+    while not anchor.is_dir() and anchor != anchor.parent:
+        anchor = anchor.parent
+    root = await _toplevel(anchor)
+    if root is None:
+        raise ToolError(f"{anchor} is not inside a git work tree.")
+
+    real = anchor.resolve() / target.relative_to(anchor)
+    try:
+        pathspec = real.relative_to(root).as_posix()
+    except ValueError:
+        pathspec = str(real)  # let git explain what's wrong with it
+    foreign = root != await _toplevel(meta.cwd)
+    return _DiffRepo(root=root, pathspec=pathspec, foreign=foreign)
+
+
+async def _toplevel(cwd: Path) -> Path | None:
+    """The work-tree root containing ``cwd``; None outside one (or in a bare repo)."""
+    if not cwd.is_dir():
+        return None
+    code, out, _ = await _git(cwd, "rev-parse", "--show-toplevel")
+    if code != 0 or not out.strip():
+        return None
+    return Path(out.strip()).resolve()
+
+
+def _describe_diff_target(input: ShowInput, ref: str | None, repo: _DiffRepo) -> str:
+    if repo.foreign:
+        # Name the repo-relative path *and* the repo, so a diff from another
+        # checkout is never mistaken for one from the entity's own.
+        inner = repo.pathspec if repo.pathspec not in (None, ".") else None
+        scope = f"{inner or 'the working tree'} in {repo.root.name}"
+    else:
+        scope = input.path or "the working tree"
     if ref is not None:
         return f"{scope} ({ref})"
     if input.staged:
