@@ -704,3 +704,121 @@ async def test_thinking_only_slice_is_counted_without_an_api_call() -> None:
     assert await counter.count_blocks([block]) == 321
     assert await counter.count_block_content(block) == 321
     assert messages.calls == []
+
+
+# --- Opaque provider blocks: redacted_thinking + unknown types (1b) ---------
+
+
+def _sdk_block(value: dict[str, Any]) -> Any:
+    """Build a content block the way the SDK does from wire JSON."""
+    from anthropic._models import construct_type
+    from anthropic.types import ContentBlock
+
+    return construct_type(type_=cast(Any, ContentBlock), value=value)
+
+
+def test_redacted_thinking_is_kept_verbatim_not_dropped() -> None:
+    from anthropic.types import ThinkingBlock
+
+    from spellbook.backends.anthropic import _normalize_content_blocks
+    from spellbook.ir_types import IRProviderBlock
+
+    content: list[Any] = [
+        ThinkingBlock(type="thinking", thinking="t", signature="sig"),
+        _sdk_block({"type": "redacted_thinking", "data": "ENCRYPTED"}),
+    ]
+    blocks, _ = _normalize_content_blocks(content)
+    assert isinstance(blocks[1], IRProviderBlock)
+    assert blocks[1].provider == "anthropic"
+    assert blocks[1].kind == "redacted_thinking"
+    assert blocks[1].raw == {"type": "redacted_thinking", "data": "ENCRYPTED"}
+
+
+def test_unknown_block_type_is_kept_with_only_sent_fields(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from spellbook.backends.anthropic import _normalize_content_blocks
+    from spellbook.ir_types import IRProviderBlock
+
+    wire = {"type": "future_block", "payload": {"x": 1}}
+    with caplog.at_level("WARNING", logger="spellbook.backends.anthropic"):
+        blocks, _ = _normalize_content_blocks([_sdk_block(wire)])
+    [block] = blocks
+    assert isinstance(block, IRProviderBlock)
+    assert block.raw == wire
+    assert any("future_block" in r.getMessage() for r in caplog.records)
+
+
+def test_partial_snapshot_keeps_redacted_thinking() -> None:
+    from spellbook.backends.anthropic import _normalize_partial_content_blocks
+    from spellbook.ir_types import IRProviderBlock
+
+    blocks, _ = _normalize_partial_content_blocks(
+        [_sdk_block({"type": "redacted_thinking", "data": "E"})]
+    )
+    assert [type(b) for b in blocks] == [IRProviderBlock]
+
+
+def test_provider_block_projects_in_place_and_foreign_ones_are_skipped() -> None:
+    from spellbook.backends.anthropic import _ir_blocks_to_message_params
+    from spellbook.ir_types import (
+        IRAssistantTextBlock,
+        IRProviderBlock,
+        IRThinkingBlock,
+        IRUserTextBlock,
+    )
+
+    blocks: list[Any] = [
+        IRUserTextBlock(text="q", origin="human"),
+        IRThinkingBlock(text="t", signature="sig"),
+        IRProviderBlock(
+            provider="anthropic",
+            kind="redacted_thinking",
+            raw={"type": "redacted_thinking", "data": "E"},
+        ),
+        IRProviderBlock(provider="openai", kind="reasoning", raw={"type": "reasoning"}),
+        IRAssistantTextBlock(text="a"),
+    ]
+    [user, assistant] = _ir_blocks_to_message_params(blocks)
+    assert user["role"] == "user"
+    assert [part["type"] for part in cast(list[Any], assistant["content"])] == [
+        "thinking",
+        "redacted_thinking",
+        "text",
+    ]
+    assert cast(list[Any], assistant["content"])[1] == {
+        "type": "redacted_thinking",
+        "data": "E",
+    }
+
+
+def test_redacted_thinking_share_is_carved_out_of_thinking_tokens() -> None:
+    from spellbook.backends.anthropic import _attribute_thinking_tokens
+    from spellbook.ir_types import IRProviderBlock, IRThinkingBlock
+
+    blocks: list[Any] = [
+        IRThinkingBlock(text="t", signature="s" * 100),
+        IRProviderBlock(
+            provider="anthropic",
+            kind="redacted_thinking",
+            raw={"type": "redacted_thinking", "data": "d" * 100},
+        ),
+    ]
+    stamped = _attribute_thinking_tokens(blocks, 1000)
+    assert cast(IRThinkingBlock, stamped[0]).tokens == 500
+
+
+def test_provider_block_round_trips_through_the_transcript_union() -> None:
+    from pydantic import TypeAdapter
+
+    from spellbook.homunculus.common import render_context_block
+    from spellbook.ir_types import IRBlock, IRProviderBlock
+
+    block = IRProviderBlock(
+        provider="anthropic",
+        kind="redacted_thinking",
+        raw={"type": "redacted_thinking", "data": "E"},
+    )
+    adapter: TypeAdapter[Any] = TypeAdapter(IRBlock)
+    assert adapter.validate_json(adapter.dump_json(block)) == block
+    assert "redacted_thinking" in render_context_block(block)

@@ -59,6 +59,7 @@ from ..ir_types import (
     IRStreamThinkingDeltaEvent,
     IRStreamThinkingEndEvent,
     IRStreamThinkingStartEvent,
+    IRProviderBlock,
     IRThinkingBlock,
     IRToolCallBlock,
     IRToolResultBlock,
@@ -78,6 +79,9 @@ logger = logging.getLogger(__name__)
 # ``thinking.block_binding`` this changes nothing about what the model reads —
 # it is pure observability (see docs/signed-thinking-v2-investigation.md).
 THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
+
+PROVIDER = "anthropic"
+REDACTED_THINKING = "redacted_thinking"
 
 
 @dataclass
@@ -350,7 +354,7 @@ class AnthropicTokenCounter(TokenCounter):
                 blocks.append(IRUserTextBlock(text=block.text, origin="human"))
             case IRThinkingBlock() if block.tokens is not None:
                 return block.tokens
-            case IRThinkingBlock():
+            case IRThinkingBlock() | IRProviderBlock():
                 blocks.append(IRUserTextBlock(text=".", origin="human"))
                 blocks.append(block)
                 blocks.append(IRAssistantTextBlock(text=".", origin="model"))
@@ -556,6 +560,10 @@ def _normalize_content_blocks(
                     )
                 )
                 has_tool_use = True
+            case _:
+                provider_block = _provider_block(block)
+                if provider_block is not None:
+                    blocks.append(provider_block)
 
     return _attribute_thinking_tokens(blocks, thinking_tokens), has_tool_use
 
@@ -577,9 +585,17 @@ def _attribute_thinking_tokens(
     if not signed:
         return blocks
     weights = [len(cast(IRThinkingBlock, blocks[i]).signature) for i in signed]
-    total_weight = sum(weights)
+    # Redacted thinking shares the reported total but has no tokens field (it
+    # is still sent when counting), so its share is carved out, not assigned.
+    redacted_weight = sum(
+        len(str(block.raw.get("data", "")))
+        for block in blocks
+        if isinstance(block, IRProviderBlock) and block.kind == REDACTED_THINKING
+    )
+    total_weight = sum(weights) + redacted_weight
+    assigned_total = thinking_tokens * sum(weights) // total_weight
     stamped = list(blocks)
-    remaining = thinking_tokens
+    remaining = assigned_total
     for position, (index, weight) in enumerate(zip(signed, weights, strict=True)):
         if position == len(signed) - 1:
             share = remaining
@@ -590,6 +606,24 @@ def _attribute_thinking_tokens(
             update={"tokens": share}
         )
     return stamped
+
+
+def _provider_block(block: object) -> IRProviderBlock | None:
+    """Wrap an Anthropic content block Spellbook doesn't model. Dumps only the
+    fields the provider actually sent, so it round-trips byte-for-byte in value
+    (an added ``null`` would change the prefix or be rejected)."""
+    if hasattr(block, "model_dump"):
+        raw = cast(BaseModel, block).model_dump(mode="json", exclude_unset=True)
+    elif isinstance(block, Mapping):
+        raw = dict(cast(Mapping[str, Any], block))
+    else:
+        return None
+    kind = raw.get("type")
+    if not isinstance(kind, str):
+        return None
+    if kind != REDACTED_THINKING:
+        logger.warning("anthropic.unmodeled_content_block kind=%s kept_verbatim", kind)
+    return IRProviderBlock(provider=PROVIDER, kind=kind, raw=raw)
 
 
 def _split_known_thinking(blocks: Sequence[IRBlock]) -> tuple[list[IRBlock], int]:
@@ -635,6 +669,12 @@ def _normalize_partial_content_blocks(
                 )
             case ToolUseBlock():
                 pass
+            case _ if getattr(block, "type", None) == REDACTED_THINKING:
+                # Arrives whole in content_block_start, so a cancelled snapshot
+                # holds it complete; keeping it keeps the thinking chain intact.
+                provider_block = _provider_block(block)
+                if provider_block is not None:
+                    blocks.append(provider_block)
 
     return blocks, has_tool_use
 
@@ -789,6 +829,8 @@ def _ir_blocks_to_message_params(
                                 signature=b.signature, thinking=b.text, type="thinking"
                             )
                         )
+                    case IRProviderBlock():
+                        msg_content.append(cast(Any, dict(b.raw)))
                     case IRToolCallBlock():
                         msg_content.append(
                             _mark(
@@ -817,6 +859,10 @@ def _ir_blocks_to_message_params(
             # at the provider projection; the transcript keeps it unchanged.
             # Neighbouring blocks then merge as if it were never sent.
             continue
+        if isinstance(block, IRProviderBlock) and block.provider != PROVIDER:
+            # Another provider's native content (e.g. after a model switch)
+            # means nothing here; skip it like any unreadable block.
+            continue
         match block:
             case IRUserTextBlock():
                 if last_role == "assistant":
@@ -833,7 +879,7 @@ def _ir_blocks_to_message_params(
                     _flush(buffer, last_role)
                 buffer.append(block)
                 last_role = "user"
-            case IRThinkingBlock():
+            case IRThinkingBlock() | IRProviderBlock():
                 if last_role == "user":
                     _flush(buffer, last_role)
                 buffer.append(block)

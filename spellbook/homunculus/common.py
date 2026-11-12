@@ -18,6 +18,7 @@ from spellbook.ir_types import (
     IRSemanticBlock,
     IRSemanticBlockSummary,
     IRSemanticBlockRange,
+    IRProviderBlock,
     IRThinkingBlock,
     IRToolCallBlock,
     IRToolResultBlock,
@@ -193,6 +194,8 @@ def _render_block_markdown(block: IRBlock) -> str:
             raise AssertionError("Canonical refusals are handled before dispatch.")
         case IRThinkingBlock():
             return f"**Thinking:** {block.text}"
+        case IRProviderBlock():
+            return f"**{block.provider} `{block.kind}` block** (opaque, kept verbatim)"
         case IRToolCallBlock():
             return (
                 f"**Tool call (`{block.tool}`):** "

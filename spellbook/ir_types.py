@@ -167,6 +167,28 @@ class IRThinkingBlock(BaseModel, frozen=True):
     tokens: int | None = None
 
 
+class IRProviderBlock(BaseModel, frozen=True):
+    """Provider-native assistant content Spellbook doesn't model, kept verbatim.
+
+    Anthropic's ``redacted_thinking`` is the load-bearing case: it is part of
+    the signed thinking chain, so dropping one opens a gap that invalidates
+    every later thinking block. Unknown future block types land here too
+    instead of vanishing. ``raw`` is the block exactly as the provider returned
+    it (no added defaults) and is sent back unchanged; other providers skip it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["provider"] = "provider"
+    time: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    turn_id: str | None = None
+    event_id: str | None = None
+    origin: Literal["model"] = "model"
+
+    provider: str
+    kind: str
+    raw: dict[str, Any]
+
+
 class IRToolCallBlock(BaseModel, frozen=True):
     model_config = ConfigDict(extra="forbid")
     type: Literal["tool_call"] = "tool_call"
@@ -214,6 +236,7 @@ IRBlock = Annotated[
     | IRRefusalBlock
     | IRImageBlock
     | IRThinkingBlock
+    | IRProviderBlock
     | IRToolCallBlock
     | IRToolResultBlock,
     Field(discriminator="type"),

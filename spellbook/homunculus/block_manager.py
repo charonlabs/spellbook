@@ -31,6 +31,7 @@ from spellbook.ir_types import (
     IRSemanticBlockPin,
     IRSemanticBlockRange,
     IRSemanticBlockSummary,
+    IRProviderBlock,
     IRThinkingBlock,
     IRTokenRangeCount,
     IRToolCallBlock,
@@ -556,6 +557,7 @@ class BlockManager:
                 IRAssistantTextBlock()
                 | IRRefusalBlock()
                 | IRThinkingBlock()
+                | IRProviderBlock()
                 | IRToolCallBlock()
             ):
                 return "assistant"
