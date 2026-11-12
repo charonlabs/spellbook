@@ -288,14 +288,25 @@ class AnthropicGenerationStream(GenerationStream):
         if not parsed:
             return
         self._input_transformations.extend(parsed)
-        for item in parsed:
-            log = logger.warning if item.is_prefix_mismatch else logger.info
-            log(
-                "anthropic.input_transformation model=%s type=%s path=%s reason=%s",
+        # One line per response: after a legacy prefix edit every later thinking
+        # block mismatches on every request, so per-block lines would flood.
+        mismatches = [item for item in parsed if item.is_prefix_mismatch]
+        if mismatches:
+            logger.warning(
+                "anthropic.input_transformation model=%s prefix_binding_mismatch "
+                "count=%s first_path=%s types=%s",
                 self._model,
-                item.type,
-                item.path,
-                item.reason,
+                len(mismatches),
+                mismatches[0].path,
+                sorted({item.type for item in mismatches}),
+            )
+        others = [item for item in parsed if not item.is_prefix_mismatch]
+        if others:
+            logger.info(
+                "anthropic.input_transformation model=%s count=%s reasons=%s",
+                self._model,
+                len(others),
+                sorted({str(item.reason) for item in others}),
             )
 
     def _start_refusal_debug_segment(

@@ -506,7 +506,9 @@ async def test_input_transformations_are_captured_and_mismatch_logged(
     ]
     warnings = [r for r in caplog.records if r.levelname == "WARNING"]
     assert len(warnings) == 1
-    assert "prefix_binding_mismatch" in warnings[0].getMessage()
+    message = warnings[0].getMessage()
+    assert "prefix_binding_mismatch count=1" in message
+    assert "first_path=messages.1.content.0" in message
 
 
 @pytest.mark.asyncio
