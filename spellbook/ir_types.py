@@ -308,6 +308,27 @@ RuntimeConfigSource = Literal["model", "operator"]
 RuntimeConfigValue = int | bool | str
 
 
+class IRInputTransformation(BaseModel, frozen=True):
+    """A change the provider made to the request before the model read it.
+
+    Anthropic reports these for thinking blocks it dropped or let through
+    despite a failed prefix check (``input_transformations`` under the
+    ``thinking-binding-controls`` beta). ``type`` and ``reason`` stay open
+    strings: the provider adds values over time, and an unknown one is still
+    worth recording verbatim."""
+
+    model_config = ConfigDict(extra="forbid")
+    type: str
+    path: str | None = None
+    reason: str | None = None
+
+    @property
+    def is_prefix_mismatch(self) -> bool:
+        """True when an earlier part of the conversation changed under a
+        signed thinking block — the edit class the epoch design eliminates."""
+        return self.reason == "prefix_binding_mismatch"
+
+
 class IRGeneration(BaseModel, frozen=True):
     model_config = ConfigDict(extra="forbid")
     time: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -316,6 +337,7 @@ class IRGeneration(BaseModel, frozen=True):
     blocks: list[IRBlock]
     stop_reason: StopReason
     usage: IRUsage | None
+    input_transformations: list[IRInputTransformation] = Field(default_factory=list)
 
     @property
     def tool_calls(self) -> list[IRToolCallBlock]:

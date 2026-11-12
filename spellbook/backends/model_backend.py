@@ -44,6 +44,8 @@ class RequestSurface:
     output_config: dict[str, Any] | None = None
     cache_control: dict[str, Any] | None = None
     max_output_tokens: int = 128_000
+    # Provider beta flags this request needs (Anthropic: ``anthropic-beta``).
+    betas: tuple[str, ...] = ()
 
 
 class TokenCounter(Protocol):

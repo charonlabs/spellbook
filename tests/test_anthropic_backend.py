@@ -395,3 +395,160 @@ def test_cancelled_snapshot_thinking_never_reaches_request_surface() -> None:
         for message in surface.messages
         for part in message["content"]
     )
+
+
+# --- Signed-thinking observability (Step 0) --------------------------------
+
+
+def _message_start(input_transformations: object = None) -> object:
+    message = SimpleNamespace(usage=_usage())
+    if input_transformations is not None:
+        message.input_transformations = input_transformations
+    return SimpleNamespace(type="message_start", message=message)
+
+
+def _final_text_message() -> object:
+    from anthropic.types import ParsedTextBlock
+
+    return SimpleNamespace(
+        content=[ParsedTextBlock(type="text", text="hi", citations=None)],
+        stop_reason="end_turn",
+        usage=_usage(),
+    )
+
+
+def test_request_surface_carries_thinking_binding_beta() -> None:
+    from spellbook.backends.anthropic import THINKING_BINDING_BETA
+
+    backend = AnthropicBackend(client=cast(AsyncAnthropic, _FakeAnthropicClient()))
+    surface = backend.build_request_surface(
+        model="claude-opus-5-5",
+        system="s",
+        blocks=[],
+        tools=[],
+        max_output_tokens=1024,
+        effort="high",
+    )
+    assert surface.betas == (THINKING_BINDING_BETA,)
+    # Observability only: no block_binding, so behaviour is unchanged.
+    assert surface.thinking == {"type": "adaptive", "display": "summarized"}
+
+
+def test_stream_sends_anthropic_beta_header() -> None:
+    client = _FakeAnthropicClient()
+    backend = AnthropicBackend(client=cast(AsyncAnthropic, client))
+    surface = RequestSurface(
+        model="claude-opus-5-5",
+        messages=[{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+        betas=("thinking-binding-controls-2026-08-01", "context-management-2025-06-27"),
+    )
+    backend.stream(surface, CancelToken())
+    headers = client.messages.post_calls[0]["kwargs"]["options"]["headers"]
+    assert headers["anthropic-beta"] == (
+        "thinking-binding-controls-2026-08-01,context-management-2025-06-27"
+    )
+
+
+def test_stream_omits_beta_header_when_surface_has_none() -> None:
+    client = _FakeAnthropicClient()
+    backend = AnthropicBackend(client=cast(AsyncAnthropic, client))
+    surface = RequestSurface(
+        model="claude-opus-5-5",
+        messages=[{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+    )
+    backend.stream(surface, CancelToken())
+    headers = client.messages.post_calls[0]["kwargs"]["options"]["headers"]
+    assert "anthropic-beta" not in headers
+
+
+@pytest.mark.asyncio
+async def test_input_transformations_are_captured_and_mismatch_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    events = [
+        _message_start(
+            [
+                {
+                    "type": "thinking_mismatch_allowed",
+                    "path": "messages.1.content.0",
+                    "reason": "prefix_binding_mismatch",
+                },
+                {
+                    "type": "thinking_dropped",
+                    "path": "messages.3.content.0",
+                    "reason": "model_binding_mismatch",
+                },
+                {"path": "no-type-is-skipped"},
+            ]
+        ),
+        _block_start("text"),
+        _text_delta("hi"),
+        _block_stop(),
+    ]
+    stream = AnthropicGenerationStream(
+        cast(Any, _FakeAnthropicStreamContext(events, _final_text_message())),
+        model="claude-opus-5-5",
+    )
+    with caplog.at_level("INFO", logger="spellbook.backends.anthropic"):
+        generation = await _drain_stream(stream)
+
+    assert [(t.type, t.path, t.reason) for t in generation.input_transformations] == [
+        (
+            "thinking_mismatch_allowed",
+            "messages.1.content.0",
+            "prefix_binding_mismatch",
+        ),
+        ("thinking_dropped", "messages.3.content.0", "model_binding_mismatch"),
+    ]
+    assert [t.is_prefix_mismatch for t in generation.input_transformations] == [
+        True,
+        False,
+    ]
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "prefix_binding_mismatch" in warnings[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_message_delta_transformations_supersede_message_start() -> None:
+    events = [
+        _message_start(
+            [
+                {
+                    "type": "thinking_dropped",
+                    "path": "messages.1.content.0",
+                    "reason": "x",
+                }
+            ]
+        ),
+        SimpleNamespace(
+            type="message_delta",
+            input_transformations=[
+                {
+                    "type": "thinking_dropped",
+                    "path": "messages.5.content.0",
+                    "reason": "y",
+                }
+            ],
+        ),
+    ]
+    stream = AnthropicGenerationStream(
+        cast(Any, _FakeAnthropicStreamContext(events, _final_text_message())),
+        model="claude-opus-5-5",
+    )
+    generation = await _drain_stream(stream)
+    assert [t.path for t in generation.input_transformations] == [
+        "messages.5.content.0"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_no_transformations_means_empty_list() -> None:
+    stream = AnthropicGenerationStream(
+        cast(
+            Any, _FakeAnthropicStreamContext([_message_start()], _final_text_message())
+        ),
+        model="claude-opus-5-5",
+    )
+    generation = await _drain_stream(stream)
+    assert generation.input_transformations == []

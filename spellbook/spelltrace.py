@@ -288,6 +288,7 @@ class TraceWriter:
             "thinking": surface.thinking,
             "output_config": surface.output_config,
             "cache_control": surface.cache_control,
+            "betas": list(surface.betas),
             "max_output_tokens": surface.max_output_tokens,
         }
         conn.execute(
@@ -420,6 +421,16 @@ class TraceCall:
                 "model": generation.model,
                 "block_kinds": kinds,
                 "tool_calls": [call.tool for call in generation.tool_calls],
+                **(
+                    {
+                        "input_transformations": [
+                            item.model_dump(exclude_none=True)
+                            for item in generation.input_transformations
+                        ]
+                    }
+                    if generation.input_transformations
+                    else {}
+                ),
             },
         )
 
