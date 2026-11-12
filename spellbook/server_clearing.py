@@ -38,6 +38,18 @@ DEFAULT_CLEAR_KEEP = 8
 DEFAULT_EXCLUDE_TOOLS: tuple[str, ...] = ("Forget", "ForgetToolResult", "Pin", "Skill")
 
 
+# The notice the server appends after the final tool result on the request
+# where uncleared tool uses equal the trigger (P3, quoted verbatim by the model;
+# keep-1 because the model's next call joins the kept window). The weekly probe
+# (scripts/probe_clearing_warning.py) diffs the live text against this.
+CLEARING_WARNING_TEMPLATE = (
+    "All but the {kept} most recent function calls and results will be cleared "
+    "from your context soon. Make sure to write down any information you might "
+    "need to remember for the future before that happens, ONLY if you have not "
+    "done so already"
+)
+
+
 @dataclass(frozen=True, slots=True)
 class ServerToolClearing:
     trigger: int = DEFAULT_CLEAR_TRIGGER
@@ -71,6 +83,9 @@ class ServerToolClearing:
         """True on the request where the server injects its "will be cleared
         soon" notice: uncleared tool uses exactly at the trigger (P3)."""
         return tool_uses - self.cleared_count(tool_uses) == self.trigger
+
+    def expected_warning(self) -> str:
+        return CLEARING_WARNING_TEMPLATE.format(kept=max(0, self.keep - 1))
 
     def counted_calls(
         self, blocks: Sequence[IRBlock]

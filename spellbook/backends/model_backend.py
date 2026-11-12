@@ -69,6 +69,7 @@ class ProviderRecovery:
     reason: str
     sticky_key: str | None = None
     disclosure: str | None = None
+    retry_after_seconds: float = 0.0
 
 
 PROVIDER_RECOVERY_NAMESPACE = "provider_recovery"

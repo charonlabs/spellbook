@@ -124,6 +124,15 @@ class Generator:
                     )
                     if self._on_recovery is not None:
                         self._on_recovery(recovery)
+                    if recovery.retry_after_seconds > 0 and await self._sleep_or_cancel(
+                        recovery.retry_after_seconds, cancel_token
+                    ):
+                        return IRGeneration(
+                            model=surface.model,
+                            blocks=[],
+                            stop_reason="cancelled",
+                            usage=None,
+                        )
                     surface = recovery.surface
                     attempt += 1
                     continue

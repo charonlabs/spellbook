@@ -92,6 +92,11 @@ PROVIDER = "anthropic"
 # (it is in the transcript), so the fix must persist with the session.
 DROP_MISMATCHED_THINKING = "thinking_prefix_mismatch_drop_block"
 _PREFIX_MISMATCH_MARKER = "bound to a different conversation"
+# A transient, content-free 400 seen on the request where server-side clearing
+# injects its warning (P3: 4 of 9 at that point, 0 of ~30 elsewhere; the same
+# request passes on retry). Matched exactly so real validation errors still fail.
+_OPAQUE_INVALID_REQUEST = "Invalid request data"
+_OPAQUE_RETRY_DELAY_SECONDS = 1.0
 
 # Models that take role:"system" messages mid-conversation and honour them
 # after tool results. Sonnet 5 has no support; Sonnet/Haiku 5.5 may treat a
@@ -516,7 +521,14 @@ class AnthropicBackend(ModelBackend):
         here on. Only adaptive thinking accepts ``block_binding``."""
         if getattr(exc, "status_code", None) != 400:
             return None
-        if _PREFIX_MISMATCH_MARKER not in _api_error_message(exc):
+        message = _api_error_message(exc)
+        if message.strip() == _OPAQUE_INVALID_REQUEST:
+            return ProviderRecovery(
+                surface=surface,
+                reason="opaque_invalid_request",
+                retry_after_seconds=_OPAQUE_RETRY_DELAY_SECONDS,
+            )
+        if _PREFIX_MISMATCH_MARKER not in message:
             return None
         thinking = dict(surface.thinking or {})
         if thinking.get("type") != "adaptive":
