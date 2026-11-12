@@ -8,6 +8,7 @@ from spellbook.ir_types import (
     IRImageBlock,
     IRRefusalBlock,
     IRProviderBlock,
+    IRSystemMessageBlock,
     IRThinkingBlock,
     IRTokenPrefixCount,
     IRTokenRangeCount,
@@ -260,7 +261,7 @@ class TokenMeter:
                     if not repaired:
                         repaired.append(IRUserTextBlock(text=".", origin="human"))
                     repaired.append(block)
-                case IRUserTextBlock() | IRImageBlock():
+                case IRUserTextBlock() | IRSystemMessageBlock() | IRImageBlock():
                     repaired.append(block)
 
         if not pending:

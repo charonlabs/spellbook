@@ -16,6 +16,7 @@ these and sees them via their own path. Further investigation warranted before w
 
 from datetime import datetime, timezone
 from pathlib import Path
+from collections.abc import Sequence
 from typing import Annotated, Any, Literal, Self
 from uuid import uuid4
 
@@ -33,6 +34,43 @@ class IRUserTextBlock(BaseModel, frozen=True):
     origin: Literal["human", "conduit", "system", "memory"]
 
     text: str
+
+
+class IRSystemMessageBlock(BaseModel, frozen=True):
+    """The harness speaking in its own voice, mid-conversation.
+
+    Rendered as a ``role: "system"`` message where the provider and model
+    support it (and only where the API allows one: right after a user turn,
+    before an assistant turn). A system message is not a turn boundary, so
+    footers sent this way don't fragment the model's tool loop into turns.
+    Everywhere else it renders as user-turn text, exactly like a classic
+    footer. Never carries other minds' words — those stay user text."""
+
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["system_message"] = "system_message"
+    time: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    turn_id: str | None = None
+    event_id: str | None = None
+    origin: Literal["system"] = "system"
+
+    text: str
+
+
+def system_messages_as_user_text(blocks: Sequence["IRBlock"]) -> list["IRBlock"]:
+    """Render harness system messages as classic footer text, for providers
+    and surfaces without mid-conversation system messages."""
+    return [
+        IRUserTextBlock(
+            text=block.text,
+            origin="system",
+            time=block.time,
+            turn_id=block.turn_id,
+            event_id=block.event_id,
+        )
+        if isinstance(block, IRSystemMessageBlock)
+        else block
+        for block in blocks
+    ]
 
 
 class IRAssistantTextBlock(BaseModel, frozen=True):
@@ -232,6 +270,7 @@ class IRToolResultBlock(BaseModel, frozen=True):
 
 IRBlock = Annotated[
     IRUserTextBlock
+    | IRSystemMessageBlock
     | IRAssistantTextBlock
     | IRRefusalBlock
     | IRImageBlock

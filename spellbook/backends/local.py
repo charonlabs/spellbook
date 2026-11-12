@@ -45,6 +45,7 @@ from spellbook.surface_builder import RequestSurfaceBuilder
 
 from ..cancel_token import CancelToken
 from ..ir_types import (
+    system_messages_as_user_text,
     IRAssistantTextBlock,
     IRBlock,
     IRGeneration,
@@ -627,6 +628,7 @@ def _surface_messages(surface: RequestSurface) -> list[dict[str, Any]]:
 
 def ir_blocks_to_chat_messages(blocks: Sequence[IRBlock]) -> list[dict[str, Any]]:
     """Project IR blocks onto Chat Completions messages (system excluded)."""
+    blocks = system_messages_as_user_text(blocks)
     messages: list[dict[str, Any]] = []
     user_parts: list[dict[str, Any]] = []
     assistant: dict[str, Any] | None = None

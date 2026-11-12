@@ -25,7 +25,14 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from spellbook.inbound import InboundMessageQueue
-from spellbook.ir_types import FooterSource, FooterType, IRFooter, IRUserTextBlock
+from spellbook.ir_types import (
+    FooterSource,
+    FooterType,
+    IRBlock,
+    IRFooter,
+    IRSystemMessageBlock,
+    IRUserTextBlock,
+)
 from spellbook.recorder import Recorder
 from spellbook.round_lifecycle import (
     ContextBlockIntegrator,
@@ -35,6 +42,10 @@ from spellbook.round_lifecycle import (
 
 if TYPE_CHECKING:
     from spellbook.debug_visibility import DebugEmitter
+
+# Footer sources that carry words from outside the harness: other minds
+# (conduits) and the Minecraft surface (other players' chat).
+EXTERNAL_FOOTER_SOURCES: frozenset[FooterSource] = frozenset({"conduit", "minecraft"})
 
 
 class FooterController:
@@ -184,13 +195,33 @@ class FooterControllerRoundLifecycle(RoundLifecycle):
         pending = self._controller.collect_and_drain()
         if not pending:
             return
-        rendered = self._controller.render_footers(pending)
+        # Other minds' words (and game chat) stay user-turn text: a system
+        # message carries operator authority. The harness's own voice goes in
+        # a system message — last, so it sits right before the model's turn.
+        external = [f for f in pending if f.source in EXTERNAL_FOOTER_SOURCES]
+        harness = [f for f in pending if f.source not in EXTERNAL_FOOTER_SOURCES]
+        footer_blocks: list[IRBlock] = []
+        if external:
+            footer_blocks.append(
+                IRUserTextBlock(
+                    text=self._controller.render_footers(external), origin="system"
+                )
+            )
+        if harness:
+            footer_blocks.append(
+                IRSystemMessageBlock(text=self._controller.render_footers(harness))
+            )
+        rendered = "\n".join(
+            block.text
+            for block in footer_blocks
+            if isinstance(block, IRUserTextBlock | IRSystemMessageBlock)
+        )
         self._debug_injected_footers(ctx=ctx, footers=pending, rendered=rendered)
-        footer_block = IRUserTextBlock(text=rendered, origin="system")
-        ctx.blocks.append(footer_block)
-        ctx.blocks_this_round.append(footer_block)
-        self._recorder.write_block(footer_block)
-        await self._homunculus.integrate_context_blocks([footer_block])
+        for footer_block in footer_blocks:
+            ctx.blocks.append(footer_block)
+            ctx.blocks_this_round.append(footer_block)
+            self._recorder.write_block(footer_block)
+        await self._homunculus.integrate_context_blocks(footer_blocks)
 
     def _debug_injected_footers(
         self, *, ctx: RoundContext, footers: list[IRFooter], rendered: str

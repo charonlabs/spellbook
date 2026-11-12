@@ -19,6 +19,7 @@ from spellbook.ir_types import (
     IRSemanticBlockSummary,
     IRSemanticBlockRange,
     IRProviderBlock,
+    IRSystemMessageBlock,
     IRThinkingBlock,
     IRToolCallBlock,
     IRToolResultBlock,
@@ -188,6 +189,8 @@ def _render_block_markdown(block: IRBlock) -> str:
                 "system": "System",
             }[block.origin]
             return f"**{label}:** {block.text}"
+        case IRSystemMessageBlock():
+            return f"**System:** {block.text}"
         case IRAssistantTextBlock():
             return f"**Assistant:** {block.text}"
         case IRRefusalBlock():

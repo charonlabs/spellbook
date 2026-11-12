@@ -17,6 +17,7 @@ from spellbook.ir_types import (
     IRBlock,
     IRRecord,
     IRSkillCatalog,
+    IRSystemMessageBlock,
     IRUserTextBlock,
 )
 from spellbook.recorder import Recorder
@@ -140,7 +141,7 @@ async def test_turn_start_idle_footer_does_not_duplicate_rollover_time(
     await footer_lifecycle.before_round(round_ctx)
 
     footer_block = round_ctx.blocks[-1]
-    assert isinstance(footer_block, IRUserTextBlock)
+    assert isinstance(footer_block, IRSystemMessageBlock)
     assert "Idle for 1h8m before this turn." in footer_block.text
     assert footer_block.text.count("It is now 9 AM EDT, Sunday.") == 1
 
@@ -171,7 +172,7 @@ async def test_round_rollover_is_drained_in_same_before_round(tmp_path: Path) ->
 
     assert controller.peek_pending() == []
     footer_block = ctx.blocks[-1]
-    assert isinstance(footer_block, IRUserTextBlock)
+    assert isinstance(footer_block, IRSystemMessageBlock)
     assert footer_block.origin == "system"
     assert "It is now 9 AM EDT, Sunday." in footer_block.text
 

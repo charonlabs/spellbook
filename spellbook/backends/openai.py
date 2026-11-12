@@ -22,6 +22,7 @@ from spellbook.surface_builder import RequestSurfaceBuilder
 
 from ..cancel_token import CancelToken
 from ..ir_types import (
+    system_messages_as_user_text,
     IRAssistantTextBlock,
     IRBlock,
     IRGeneration,
@@ -401,6 +402,7 @@ def _translate_system_to_instructions(
 def _ir_blocks_to_response_input_items(
     blocks: Sequence[IRBlock],
 ) -> list[dict[str, Any]]:
+    blocks = system_messages_as_user_text(blocks)
     input_items: list[dict[str, Any]] = []
     pending_user_content: list[dict[str, Any]] = []
 

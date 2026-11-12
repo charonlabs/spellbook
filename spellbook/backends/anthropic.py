@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 import logging
+import re
 from collections.abc import Mapping
 from typing import Any, Literal, Sequence, cast
 
@@ -63,6 +64,7 @@ from ..ir_types import (
     IRStreamThinkingEndEvent,
     IRStreamThinkingStartEvent,
     IRProviderBlock,
+    IRSystemMessageBlock,
     IRThinkingBlock,
     IRToolCallBlock,
     IRToolResultBlock,
@@ -90,6 +92,17 @@ PROVIDER = "anthropic"
 # (it is in the transcript), so the fix must persist with the session.
 DROP_MISMATCHED_THINKING = "thinking_prefix_mismatch_drop_block"
 _PREFIX_MISMATCH_MARKER = "bound to a different conversation"
+
+# Models that take role:"system" messages mid-conversation and honour them
+# after tool results. Sonnet 5 has no support; Sonnet/Haiku 5.5 may treat a
+# system message after a tool result as injection, so they keep user text.
+_MID_CONVERSATION_SYSTEM = re.compile(r"^claude-(fable-5|mythos-5|opus-4-8|opus-5)")
+
+
+def supports_mid_conversation_system(model: str) -> bool:
+    return _MID_CONVERSATION_SYSTEM.match(model) is not None
+
+
 REDACTED_THINKING = "redacted_thinking"
 
 
@@ -472,6 +485,7 @@ class AnthropicBackend(ModelBackend):
             tools=tools,
             messages=_ir_blocks_to_message_params(
                 blocks,
+                system_messages=supports_mid_conversation_system(model),
                 cache_breakpoint_before=cache_breakpoint_before,
                 # Park a breakpoint on the first uncleared tool_use: a chunk
                 # event then rewrites only what follows it (P3).
@@ -895,6 +909,7 @@ def _ir_blocks_to_message_params(
     *,
     cache_breakpoint_before: int | None = None,
     frontier_breakpoint_at: int | None = None,
+    system_messages: bool = False,
 ) -> list[MessageParam]:
     messages: list[MessageParam] = []
     markers = [
@@ -992,7 +1007,28 @@ def _ir_blocks_to_message_params(
         messages.append(MessageParam(role=last_role, content=msg_content))
         buffer.clear()
 
-    for block in blocks:
+    for index, block in enumerate(blocks):
+        if isinstance(block, IRSystemMessageBlock):
+            if (
+                system_messages
+                and last_role == "user"
+                and _next_role(blocks, index + 1) in (None, "assistant")
+            ):
+                # Allowed placement: after a user turn, before the model's.
+                # Adjacent harness messages merge into one.
+                _flush(buffer, last_role)
+                previous = messages[-1] if messages else None
+                if previous is not None and previous["role"] == "system":
+                    previous["content"] = f"{previous['content']}\n\n{block.text}"
+                else:
+                    messages.append(
+                        cast(MessageParam, {"role": "system", "content": block.text})
+                    )
+                continue
+            # Anywhere else (or on models without support) it is a classic
+            # footer. This fallback only ever re-renders a block no assistant
+            # output followed, so no signed thinking is bound after it.
+            block = IRUserTextBlock(text=block.text, origin="system")
         if isinstance(block, IRThinkingBlock) and not block.signature:
             # A turn interrupted mid-thinking leaves a thinking block with no
             # signature. Anthropic rejects unsigned thinking (400 "Invalid
@@ -1039,6 +1075,23 @@ def _ir_blocks_to_message_params(
 
     _flush(buffer, last_role)
     return messages
+
+
+def _next_role(blocks: Sequence[IRBlock], start: int) -> str | None:
+    """Role of the next block that will actually be sent (None at the end)."""
+    for block in blocks[start:]:
+        match block:
+            case IRSystemMessageBlock():
+                continue
+            case IRThinkingBlock() if not block.signature:
+                continue
+            case IRProviderBlock() if block.provider != PROVIDER:
+                continue
+            case IRUserTextBlock() | IRImageBlock() | IRToolResultBlock():
+                return "user"
+            case _:
+                return "assistant"
+    return None
 
 
 def _message_role(message: object) -> str | None:
