@@ -153,7 +153,10 @@ class AnthropicGenerationStream(GenerationStream):
                 input_transformations=list(self._input_transformations),
             )
 
-        blocks, has_tool_use = _normalize_content_blocks(self._response.content)
+        blocks, has_tool_use = _normalize_content_blocks(
+            self._response.content,
+            thinking_tokens=_usage_thinking_tokens(self._response.usage),
+        )
         usage = _normalize_usage(self._response.usage)
         stop_reason = self._response.stop_reason
         if stop_reason is None:
@@ -345,6 +348,8 @@ class AnthropicTokenCounter(TokenCounter):
                             blocks.append(cb)
             case IRAssistantTextBlock():
                 blocks.append(IRUserTextBlock(text=block.text, origin="human"))
+            case IRThinkingBlock() if block.tokens is not None:
+                return block.tokens
             case IRThinkingBlock():
                 blocks.append(IRUserTextBlock(text=".", origin="human"))
                 blocks.append(block)
@@ -354,12 +359,21 @@ class AnthropicTokenCounter(TokenCounter):
         return await self.count_blocks(blocks)
 
     async def count_blocks(self, blocks: list[IRBlock]) -> int | None:
-        msgs = _ir_blocks_to_message_params(self._builder.project_blocks(blocks))
+        sendable, known_thinking = _split_known_thinking(
+            self._builder.project_blocks(blocks)
+        )
+        if not sendable:
+            return known_thinking
+        msgs = _ir_blocks_to_message_params(sendable)
+        if not msgs:
+            # Nothing left to count once thinking is set aside — e.g. a run of
+            # interrupted, unsigned thinking that never reaches the provider.
+            return known_thinking
         try:
             count = await self._client.messages.count_tokens(
                 messages=msgs, model=self._model
             )
-            return count.input_tokens
+            return count.input_tokens + known_thinking
         except Exception as e:
             print(f"WARNING: Error when token counting blocks: {e}")
             return None
@@ -515,9 +529,14 @@ class AnthropicBackend(ModelBackend):
 
 def _normalize_content_blocks(
     content: list[ParsedContentBlock[NotGiven]],
+    *,
+    thinking_tokens: int | None = None,
 ) -> tuple[list[IRBlock], bool]:
     """Normalize Anthropic SDK content blocks to plain dicts.
-    Also tells you whether or not there were any tools calls for convenience"""
+    Also tells you whether or not there were any tools calls for convenience.
+
+    ``thinking_tokens`` (the response's reported thinking usage) is attributed
+    to its thinking blocks so later token counts never need to send them."""
     if content is None:
         return [], False
     blocks = []
@@ -538,7 +557,63 @@ def _normalize_content_blocks(
                 )
                 has_tool_use = True
 
-    return blocks, has_tool_use
+    return _attribute_thinking_tokens(blocks, thinking_tokens), has_tool_use
+
+
+def _attribute_thinking_tokens(
+    blocks: list[IRBlock], thinking_tokens: int | None
+) -> list[IRBlock]:
+    """Stamp each signed thinking block with its share of the response's
+    thinking tokens. One block (the common case) gets the exact total; several
+    split it by signature length, which tracks encrypted thinking size. The
+    shares always sum to the reported total."""
+    if thinking_tokens is None or thinking_tokens < 0:
+        return blocks
+    signed = [
+        i
+        for i, block in enumerate(blocks)
+        if isinstance(block, IRThinkingBlock) and block.signature
+    ]
+    if not signed:
+        return blocks
+    weights = [len(cast(IRThinkingBlock, blocks[i]).signature) for i in signed]
+    total_weight = sum(weights)
+    stamped = list(blocks)
+    remaining = thinking_tokens
+    for position, (index, weight) in enumerate(zip(signed, weights, strict=True)):
+        if position == len(signed) - 1:
+            share = remaining
+        else:
+            share = thinking_tokens * weight // total_weight
+        remaining -= share
+        stamped[index] = cast(IRThinkingBlock, blocks[index]).model_copy(
+            update={"tokens": share}
+        )
+    return stamped
+
+
+def _split_known_thinking(blocks: Sequence[IRBlock]) -> tuple[list[IRBlock], int]:
+    """Set aside thinking blocks whose token cost is already known.
+
+    Signed thinking only passes the provider's prefix check inside the exact
+    prefix that produced it; a count request (a slice, or a prefix rendered at
+    different fidelity) never reproduces that, and enforcing models reject it.
+    Known blocks are summed locally instead. Unknown ones (older transcripts)
+    are still sent, which works where enforcement is lenient."""
+    sendable: list[IRBlock] = []
+    known = 0
+    for block in blocks:
+        if isinstance(block, IRThinkingBlock) and block.tokens is not None:
+            known += block.tokens
+            continue
+        sendable.append(block)
+    return sendable, known
+
+
+def _usage_thinking_tokens(usage: object) -> int | None:
+    details = getattr(usage, "output_tokens_details", None)
+    value = _details_value(details, "thinking_tokens") if details else None
+    return value if isinstance(value, int) else None
 
 
 def _normalize_partial_content_blocks(

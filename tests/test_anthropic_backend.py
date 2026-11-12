@@ -552,3 +552,155 @@ async def test_no_transformations_means_empty_list() -> None:
     )
     generation = await _drain_stream(stream)
     assert generation.input_transformations == []
+
+
+# --- Thinking token attribution + counting without sending thinking (1a) ---
+
+
+def _final_message_with_thinking(signatures: list[str], thinking_tokens: int | None):
+    from anthropic.types import ParsedTextBlock, ThinkingBlock
+
+    content: list[Any] = [
+        ThinkingBlock(type="thinking", thinking=f"t{i}", signature=sig)
+        for i, sig in enumerate(signatures)
+    ]
+    content.append(ParsedTextBlock(type="text", text="answer", citations=None))
+    usage = SimpleNamespace(
+        input_tokens=10,
+        output_tokens=100,
+        cache_read_input_tokens=0,
+        cache_creation_input_tokens=0,
+        output_tokens_details=None
+        if thinking_tokens is None
+        else {"thinking_tokens": thinking_tokens},
+    )
+    return SimpleNamespace(content=content, stop_reason="end_turn", usage=usage)
+
+
+@pytest.mark.asyncio
+async def test_single_thinking_block_gets_exact_thinking_tokens() -> None:
+    from spellbook.ir_types import IRThinkingBlock
+
+    final = _final_message_with_thinking(["sig-a" * 10], thinking_tokens=1647)
+    stream = AnthropicGenerationStream(
+        cast(Any, _FakeAnthropicStreamContext([], final)), model="claude-opus-5-5"
+    )
+    generation = await _drain_stream(stream)
+    [thinking] = [b for b in generation.blocks if isinstance(b, IRThinkingBlock)]
+    assert thinking.tokens == 1647
+
+
+@pytest.mark.asyncio
+async def test_several_thinking_blocks_split_by_signature_and_sum_exactly() -> None:
+    from spellbook.ir_types import IRThinkingBlock
+
+    final = _final_message_with_thinking(["a" * 300, "b" * 100], thinking_tokens=1001)
+    stream = AnthropicGenerationStream(
+        cast(Any, _FakeAnthropicStreamContext([], final)), model="claude-opus-5-5"
+    )
+    generation = await _drain_stream(stream)
+    tokens = [b.tokens for b in generation.blocks if isinstance(b, IRThinkingBlock)]
+    assert tokens == [750, 251]
+    assert sum(t for t in tokens if t is not None) == 1001
+
+
+@pytest.mark.asyncio
+async def test_missing_thinking_usage_leaves_tokens_unknown() -> None:
+    from spellbook.ir_types import IRThinkingBlock
+
+    final = _final_message_with_thinking(["sig"], thinking_tokens=None)
+    stream = AnthropicGenerationStream(
+        cast(Any, _FakeAnthropicStreamContext([], final)), model="claude-opus-5-5"
+    )
+    generation = await _drain_stream(stream)
+    [thinking] = [b for b in generation.blocks if isinstance(b, IRThinkingBlock)]
+    assert thinking.tokens is None
+
+
+class _CountingMessages:
+    def __init__(self, tokens_per_message: int = 7) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self._per = tokens_per_message
+
+    async def count_tokens(self, **kwargs: Any) -> object:
+        self.calls.append(kwargs)
+        return SimpleNamespace(input_tokens=self._per * len(kwargs["messages"]))
+
+
+def _counter(messages: _CountingMessages):
+    from spellbook.backends.anthropic import AnthropicTokenCounter
+    from spellbook.surface_builder import RequestSurfaceBuilder
+
+    client = SimpleNamespace(messages=messages)
+    backend = AnthropicBackend(client=cast(AsyncAnthropic, client))
+    builder = RequestSurfaceBuilder(
+        model="claude-opus-5-5",
+        system_provider=lambda: "sys",
+        tool_schemas=[],
+        backend=backend,
+    )
+    return AnthropicTokenCounter(
+        client=cast(AsyncAnthropic, client),
+        model="claude-opus-5-5",
+        surface_builder=builder,
+    )
+
+
+def _sent_types(call: dict[str, Any]) -> list[str]:
+    return [
+        part["type"]
+        for message in call["messages"]
+        for part in message["content"]
+        if isinstance(part, dict)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_count_blocks_never_sends_thinking_with_known_tokens() -> None:
+    from spellbook.ir_types import (
+        IRAssistantTextBlock,
+        IRThinkingBlock,
+        IRUserTextBlock,
+    )
+
+    messages = _CountingMessages()
+    counter = _counter(messages)
+    blocks: list[Any] = [
+        IRUserTextBlock(text="q", origin="human"),
+        IRThinkingBlock(text="t", signature="sig", tokens=1647),
+        IRAssistantTextBlock(text="a"),
+    ]
+    count = await counter.count_blocks(blocks)
+    assert "thinking" not in _sent_types(messages.calls[0])
+    assert count == 7 * 2 + 1647
+
+
+@pytest.mark.asyncio
+async def test_count_blocks_still_sends_thinking_with_unknown_tokens() -> None:
+    from spellbook.ir_types import (
+        IRAssistantTextBlock,
+        IRThinkingBlock,
+        IRUserTextBlock,
+    )
+
+    messages = _CountingMessages()
+    counter = _counter(messages)
+    blocks: list[Any] = [
+        IRUserTextBlock(text="q", origin="human"),
+        IRThinkingBlock(text="t", signature="sig"),
+        IRAssistantTextBlock(text="a"),
+    ]
+    await counter.count_blocks(blocks)
+    assert "thinking" in _sent_types(messages.calls[0])
+
+
+@pytest.mark.asyncio
+async def test_thinking_only_slice_is_counted_without_an_api_call() -> None:
+    from spellbook.ir_types import IRThinkingBlock
+
+    messages = _CountingMessages()
+    counter = _counter(messages)
+    block = IRThinkingBlock(text="t", signature="sig", tokens=321)
+    assert await counter.count_blocks([block]) == 321
+    assert await counter.count_block_content(block) == 321
+    assert messages.calls == []

@@ -159,6 +159,12 @@ class IRThinkingBlock(BaseModel, frozen=True):
 
     text: str = ""
     signature: str = ""
+    # Context tokens this block occupies when sent back to its provider, as
+    # reported at generation time (Anthropic: usage thinking_tokens; measured to
+    # match count_tokens within the per-block framing). Token counting adds this
+    # instead of sending the block: a signed block can only be counted inside
+    # the exact prefix that produced it, which slice counts never reproduce.
+    tokens: int | None = None
 
 
 class IRToolCallBlock(BaseModel, frozen=True):
