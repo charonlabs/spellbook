@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 from uuid import uuid4
 
 from spellbook.round_lifecycle import RoundContext, RoundLifecycle
@@ -27,6 +27,7 @@ from .ir_types import (
     IRGeneration,
     IRRecord,
     IRRuntimeConfigRecord,
+    IRToolSurfaceRecord,
     IRSemanticBlock,
     IRSemanticBlockApplyModeRecord,
     IRSemanticBlockArtifact,
@@ -50,6 +51,7 @@ from .ir_types import (
     StopReason,
     RuntimeConfigNamespace,
     RuntimeConfigSource,
+    ToolSurfaceReason,
     RuntimeConfigValue,
     ToolResultTTLSource,
     ToolResultTTLTrigger,
@@ -155,6 +157,24 @@ class Recorder:
             updates=updates,
             effective=effective,
             source=source,
+            turn=self._turn,
+            turn_id=self._curr_turn_id,
+        )
+        self._write_record(record)
+        return record
+
+    def write_tool_surface(
+        self,
+        *,
+        provider: str,
+        schemas: list[dict[str, Any]],
+        reason: ToolSurfaceReason,
+    ) -> IRToolSurfaceRecord:
+        record = IRToolSurfaceRecord(
+            session_id=self._session_id,
+            provider=provider,
+            schemas=schemas,
+            reason=reason,
             turn=self._turn,
             turn_id=self._curr_turn_id,
         )

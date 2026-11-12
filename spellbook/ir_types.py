@@ -792,6 +792,31 @@ class IRRuntimeConfigRecord(BaseModel, frozen=True):
     turn_id: str
 
 
+# Why a tool surface was recorded: the first frame of a new session, a baseline
+# for a transcript that predates these records, an adopted code change on
+# resume (legacy prefix policy), or a refresh at a prefix epoch.
+ToolSurfaceReason = Literal["session_start", "baseline", "resume_refresh", "epoch"]
+
+
+class IRToolSurfaceRecord(BaseModel, frozen=True):
+    """The exact provider-shaped tool schemas the session is framed with.
+
+    Tool schemas are part of the prefix signed thinking is bound to, and they
+    are rendered from code + description files, so a deploy changes them.
+    Recording them lets resume replay the frame byte-for-byte instead of
+    re-rendering it; the latest record is the active frame."""
+
+    model_config = ConfigDict(extra="forbid")
+    session_id: str
+    ir: Literal["tool_surface"] = "tool_surface"
+    time: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    provider: str
+    schemas: list[dict[str, Any]]
+    reason: ToolSurfaceReason
+    turn: int
+    turn_id: str
+
+
 class IRConfigOverrideRecord(BaseModel, frozen=True):
     model_config = ConfigDict(extra="forbid")
     session_id: str
@@ -954,6 +979,7 @@ IRRecord = Annotated[
     | IRBlockRecord
     | IRToolResultTTLRecord
     | IRRuntimeConfigRecord
+    | IRToolSurfaceRecord
     | IRConfigOverrideRecord
     | IRFooterQueueRecord
     | IRFooterDrainRecord

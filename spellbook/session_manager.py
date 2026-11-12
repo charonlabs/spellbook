@@ -41,6 +41,11 @@ from spellbook.slash_commands import SlashCommandHandler, parse_slash_command_me
 from spellbook.skills.manager import SkillManager, SkillManagerRoundLifecycle
 from spellbook.system_response import SystemResponse
 from spellbook.surface_builder import RequestSurfaceBuilder
+from spellbook.tool_surface import (
+    TOOL_SURFACE_FOOTER_KEY,
+    footer_already_queued,
+    resolve_tool_surface,
+)
 from spellbook.timekeeper import (
     Timekeeper,
     TimekeeperRoundLifecycle,
@@ -387,12 +392,20 @@ class SessionManager:
             or DEFAULT_REFUSAL_RENDER_POLICY
         )
         refusal_renderer = RefusalRenderer(active_refusal_policy)
+        tool_surface = resolve_tool_surface(
+            provider=config.provider,
+            current=backend.build_tool_schemas(tool_registry),
+            frozen=rehydrated.tool_surface,
+            policy=config.prefix_policy,
+            is_new_session=not is_resume,
+        )
         surface_builder = RequestSurfaceBuilder.from_config(
             backend=backend,
             config=config,
             tool_registry=tool_registry,
             fork_config=fork_config,
             block_projector=refusal_renderer.project_surface,
+            tool_schemas=tool_surface.schemas,
         )
         token_counter = backend.build_token_counter(
             config=config, surface_builder=surface_builder
@@ -416,6 +429,22 @@ class SessionManager:
             else rehydrated.in_progress_turn,
             seq=(rehydrated.last_seq + 1) if rehydrated.last_seq is not None else 0,
         )
+        if tool_surface.record_reason is not None:
+            recorder.write_tool_surface(
+                provider=config.provider,
+                schemas=tool_surface.schemas,
+                reason=tool_surface.record_reason,
+            )
+        tool_surface_footer = tool_surface.footer_text
+        if tool_surface_footer is not None and not footer_already_queued(
+            rehydrated.records, key=TOOL_SURFACE_FOOTER_KEY, text=tool_surface_footer
+        ):
+            footer_controller.queue_footer(
+                text=tool_surface_footer,
+                footer_type="notif",
+                source="runtime",
+                key=TOOL_SURFACE_FOOTER_KEY,
+            )
         if rehydrated.config_override_disclosure_footer is not None:
             recorder.queue_footer(rehydrated.config_override_disclosure_footer)
         # SpellTrace disclosure: if wire tracing is active, tell the entity

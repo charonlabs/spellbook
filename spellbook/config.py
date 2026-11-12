@@ -20,6 +20,11 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from .profiles import SessionProfile, SessionType, profile_for_session_type
 
 Provider = Literal["anthropic", "openai", "local"]
+# How the rendered prefix may change during a session. "legacy" re-renders
+# freely (TTL collapse, Forget, tool refresh on resume). "epoch" keeps the
+# prefix append-only between prefix epochs (Sleep), which signed-thinking
+# models require — see docs/signed-thinking-v2-investigation.md.
+PrefixPolicy = Literal["legacy", "epoch"]
 
 DEFAULT_PROVIDER = "anthropic"
 DEFAULT_MAX_OUTPUT_TOKENS = 128_000
@@ -102,6 +107,7 @@ class SpellbookConfig(BaseModel, frozen=True):
     show_public_host: str | None = None
     base_url: str | None = None  # Custom API base URL (e.g., local vLLM server)
     sleep_enabled: bool = False
+    prefix_policy: PrefixPolicy = "legacy"
     session_type: SessionType = "main"
     profile: SessionProfile = Field(
         default_factory=lambda: profile_for_session_type("main")
