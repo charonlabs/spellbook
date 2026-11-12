@@ -72,17 +72,28 @@ def _git(cwd: Path, *args: str) -> str:
     ).stdout
 
 
+def _init_repo(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, "config", "user.email", "t@example.com")
+    _git(root, "config", "user.name", "Test")
+    _git(root, "config", "commit.gpgsign", "false")
+    (root / "a.py").write_text("one\ntwo\nthree\n")
+    (root / "b.py").write_text("alpha\n")
+    _git(root, "add", ".")
+    _git(root, "commit", "-q", "-m", "init")
+    return root
+
+
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
-    _git(tmp_path, "init", "-q", "-b", "main")
-    _git(tmp_path, "config", "user.email", "t@example.com")
-    _git(tmp_path, "config", "user.name", "Test")
-    _git(tmp_path, "config", "commit.gpgsign", "false")
-    (tmp_path / "a.py").write_text("one\ntwo\nthree\n")
-    (tmp_path / "b.py").write_text("alpha\n")
-    _git(tmp_path, "add", ".")
-    _git(tmp_path, "commit", "-q", "-m", "init")
-    return tmp_path
+    return _init_repo(tmp_path)
+
+
+@pytest.fixture
+def other_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A second, unrelated repo — not nested under the entity's cwd."""
+    return _init_repo(tmp_path_factory.mktemp("elsewhere") / "other-checkout")
 
 
 def _write_transcript(path: Path, results: list[IRToolResultBlock]) -> None:
@@ -266,6 +277,106 @@ async def test_diff_too_large(repo: Path, monkeypatch: pytest.MonkeyPatch) -> No
     (repo / "a.py").write_text("much\nlonger\ncontent\n")
     with pytest.raises(ToolError, match="too large"):
         await _show(_meta(repo), display="diff")
+
+
+@pytest.mark.asyncio
+async def test_diff_cross_repo_absolute_path(repo: Path, other_repo: Path) -> None:
+    (repo / "a.py").write_text("mine\n")  # the entity's own repo is dirty too
+    (other_repo / "a.py").write_text("one\nTWO\nthree\n")
+    result = await _show(_meta(repo), display="diff", path=str(other_repo / "a.py"))
+    payload = _assert_envelope(result, "diff")
+    assert "+TWO" in payload["diff"] and "mine" not in payload["diff"]
+    assert "diff --git a/a.py b/a.py" in payload["diff"]  # repo-relative headers
+    assert payload["path"] == str(other_repo / "a.py")  # as the entity wrote it
+    assert _text(result).startswith("Diff of a.py in other-checkout: 1 file, +1 −1")
+
+    # Pointing at the repo itself shows that whole working tree.
+    whole = await _show(_meta(repo), display="diff", path=str(other_repo))
+    assert _text(whole).startswith("Diff of the working tree in other-checkout:")
+
+
+@pytest.mark.asyncio
+async def test_diff_cross_repo_untracked_file(repo: Path, other_repo: Path) -> None:
+    (other_repo / "pkg").mkdir()
+    (other_repo / "pkg" / "new.py").write_text("fresh\n")
+    result = await _show(
+        _meta(repo), display="diff", path=str(other_repo / "pkg" / "new.py")
+    )
+    payload = _assert_envelope(result, "diff")
+    assert "+fresh" in payload["diff"]
+    assert "b/pkg/new.py" in payload["diff"]  # not an absolute /tmp/... header
+    assert "pkg/new.py | +1 −0" in _text(result)
+
+
+@pytest.mark.asyncio
+async def test_diff_cross_repo_deleted_file(repo: Path, other_repo: Path) -> None:
+    (other_repo / "pkg").mkdir()
+    (other_repo / "pkg" / "mod.py").write_text("gone\nsoon\n")
+    _git(other_repo, "add", ".")
+    _git(other_repo, "commit", "-qm", "add pkg")
+    # Remove the file *and* its directory: the anchor has to walk up.
+    (other_repo / "pkg" / "mod.py").unlink()
+    (other_repo / "pkg").rmdir()
+    result = await _show(
+        _meta(repo), display="diff", path=str(other_repo / "pkg" / "mod.py")
+    )
+    payload = _assert_envelope(result, "diff")
+    assert "-gone" in payload["diff"]
+    assert payload["stats"] == {"added": 0, "removed": 2}
+    assert "in other-checkout" in _text(result)
+
+
+@pytest.mark.asyncio
+async def test_diff_ref_resolves_in_a_worktree(
+    repo: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    wt = tmp_path_factory.mktemp("wts") / "feature-wt"
+    _git(repo, "worktree", "add", "-q", "-b", "feature", str(wt))
+    (wt / "a.py").write_text("feature work\n")
+    _git(wt, "commit", "-qam", "feature")
+    (repo / "b.py").write_text("main-side noise\n")  # must not leak in
+
+    # A shared branch ref, resolved from the worktree's checkout.
+    vs_main = await _show(_meta(repo), display="diff", path=str(wt), ref="main")
+    payload = _assert_envelope(vs_main, "diff")
+    assert "+feature work" in payload["diff"]
+    assert "noise" not in payload["diff"]
+    assert _text(vs_main).startswith("Diff of the working tree in feature-wt (main)")
+
+    # HEAD is per-worktree: HEAD~1 here is main's tip, not main's parent.
+    vs_parent = await _show(_meta(repo), display="diff", path=str(wt), ref="HEAD~1")
+    assert _assert_envelope(vs_parent, "diff")["diff"] == payload["diff"]
+
+
+@pytest.mark.asyncio
+async def test_diff_same_repo_path_is_not_labelled_foreign(repo: Path) -> None:
+    (repo / "sub").mkdir()
+    (repo / "sub" / "c.py").write_text("c\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "sub")
+    (repo / "sub" / "c.py").write_text("C\n")
+    # Entity cwd is a subdirectory; a relative path still means cwd-relative.
+    result = await _show(_meta(repo / "sub"), display="diff", path="c.py")
+    assert "diff --git a/sub/c.py" in _assert_envelope(result, "diff")["diff"]
+    assert _text(result).startswith("Diff of c.py: 1 file")
+    # An absolute path into the entity's own repo isn't "in" anything either.
+    absolute = await _show(_meta(repo), display="diff", path=str(repo / "sub"))
+    assert " in " not in _text(absolute).splitlines()[0]
+
+
+@pytest.mark.asyncio
+async def test_diff_path_outside_any_work_tree(
+    repo: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    loose = tmp_path_factory.mktemp("loose")
+    (loose / "x.py").write_text("x\n")
+    with pytest.raises(ToolError, match="not inside a git work tree"):
+        await _show(_meta(repo), display="diff", path=str(loose / "x.py"))
+
+    bare = tmp_path_factory.mktemp("bare") / "repo.git"
+    _git(repo, "clone", "-q", "--bare", str(repo), str(bare))
+    with pytest.raises(ToolError, match="not inside a git work tree"):
+        await _show(_meta(repo), display="diff", path=str(bare), ref="HEAD")
 
 
 # ─── url ─────────────────────────────────────────────────────────
