@@ -30,6 +30,7 @@ from .ir_types import (
     IRRecord,
     IRRuntimeConfigRecord,
     IRToolSurfaceRecord,
+    IRPrefixEpochRecord,
     IRSemanticBlock,
     IRSemanticBlockApplyModeRecord,
     IRSemanticBlockArtifactRecord,
@@ -94,6 +95,10 @@ class RehydrationResult(BaseModel, frozen=True):
     tool_result_ttls: list[IRToolResultTTLRecord] = Field(default_factory=list)
     runtime_config_updates: list[IRRuntimeConfigRecord] = Field(default_factory=list)
     tool_surface: IRToolSurfaceRecord | None = None
+    # Latest taken epoch, and a Sleep-requested epoch not yet taken (crash
+    # between a Sleep landing and its turn ending).
+    prefix_epoch: IRPrefixEpochRecord | None = None
+    prefix_epoch_requested: IRPrefixEpochRecord | None = None
     config_override_updates: list[IRConfigOverrideRecord] = Field(default_factory=list)
     config_override_disclosure_footer: IRFooter | None = None
     system_responses: list[IRSystemResponseRecord] = Field(default_factory=list)
@@ -209,6 +214,8 @@ class Rehydrator:
         tool_result_ttls: list[IRToolResultTTLRecord] = []
         runtime_config_updates: list[IRRuntimeConfigRecord] = []
         tool_surface: IRToolSurfaceRecord | None = None
+        prefix_epoch: IRPrefixEpochRecord | None = None
+        prefix_epoch_requested: IRPrefixEpochRecord | None = None
         config_override_updates: list[IRConfigOverrideRecord] = []
         system_responses: list[IRSystemResponseRecord] = []
         current_turn: int = 0
@@ -276,6 +283,11 @@ class Rehydrator:
                     runtime_config_updates.append(record)
                 case IRToolSurfaceRecord():
                     tool_surface = record
+                case IRPrefixEpochRecord() if record.phase == "taken":
+                    prefix_epoch = record
+                    prefix_epoch_requested = None
+                case IRPrefixEpochRecord():
+                    prefix_epoch_requested = record
                 case IRConfigOverrideRecord():
                     config_override_updates.append(record)
                 case IRSystemResponseRecord():
@@ -411,6 +423,8 @@ class Rehydrator:
             tool_result_ttls=tool_result_ttls,
             runtime_config_updates=runtime_config_updates,
             tool_surface=tool_surface,
+            prefix_epoch=prefix_epoch,
+            prefix_epoch_requested=prefix_epoch_requested,
             config_override_updates=config_override_updates,
             config_override_disclosure_footer=disclosure_footer,
             system_responses=system_responses,

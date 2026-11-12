@@ -417,9 +417,18 @@ class AnthropicTokenCounter(TokenCounter):
 class AnthropicBackend(ModelBackend):
     """ModelBackend implementation for Anthropic's Messages API."""
 
-    def __init__(self, *, client: AsyncAnthropic | None = None):
+    def __init__(
+        self,
+        *,
+        client: AsyncAnthropic | None = None,
+        drop_mismatched_thinking: bool = False,
+    ):
         self.client = client or AsyncAnthropic()
         self._sticky_recoveries: set[str] = set()
+        # Epoch sessions strip pre-epoch thinking deterministically; drop_block
+        # is the safety net for an edit nobody planned (logged as a mismatch).
+        if drop_mismatched_thinking:
+            self._sticky_recoveries.add(DROP_MISMATCHED_THINKING)
 
     @property
     def provider(self) -> str:

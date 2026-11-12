@@ -70,6 +70,15 @@ class RequestSurfaceBuilder:
         self._effort = effort
         self._block_projector = block_projector or (lambda blocks: list(blocks))
 
+    @property
+    def tool_schemas(self) -> list[dict[str, Any]]:
+        return list(self._tool_schemas)
+
+    def set_tool_schemas(self, tool_schemas: list[dict[str, Any]]) -> None:
+        """Swap the frame's tools. Only at a prefix epoch (or the legacy policy):
+        tool schemas are part of the signed-thinking prefix."""
+        self._tool_schemas = list(tool_schemas)
+
     def build(self, blocks: Sequence[IRBlock]) -> RequestSurface:
         """Build a ``RequestSurface`` from this builder's config + the given messages."""
         system = self._system_provider()

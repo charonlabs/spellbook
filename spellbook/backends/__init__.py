@@ -23,7 +23,9 @@ def build_backend(config: SpellbookConfig) -> ModelBackend:
     """Construct the model backend for a Spellbook config."""
     match config.provider:
         case "anthropic":
-            return AnthropicBackend()
+            return AnthropicBackend(
+                drop_mismatched_thinking=config.prefix_policy == "epoch"
+            )
         case "openai":
             return OpenAIBackend()
         case "local":

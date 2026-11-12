@@ -820,6 +820,49 @@ class IRToolSurfaceRecord(BaseModel, frozen=True):
     turn_id: str
 
 
+# Why a prefix epoch happened. "session_start"/"policy_adopted" take the first
+# snapshot without changing what renders; "sleep"/"forced_sleep" land the
+# Sleep frontier plus every edit queued since the last epoch.
+PrefixEpochReason = Literal["session_start", "policy_adopted", "sleep", "forced_sleep"]
+
+
+class IRBlockRenderState(BaseModel, frozen=True):
+    """How one semantic block renders to the provider during an epoch."""
+
+    model_config = ConfigDict(extra="forbid")
+    block_id: str
+    mode: SemanticBlockMode
+    facet_pins: list[IRSemanticBlockPin] = Field(default_factory=list)
+
+
+class IRPrefixEpochRecord(BaseModel, frozen=True):
+    """A prefix epoch: the only moment the provider-facing context may change
+    anywhere but its end (``prefix_policy="epoch"``).
+
+    Between epochs the context is append-only: TTL expiry, Forget and facet
+    pins update canonical state at once but render at the next epoch. A
+    ``requested`` record (written when a Sleep lands) survives a crash so the
+    epoch is still taken on resume; a ``taken`` record carries the snapshot
+    rendering follows until the next one.
+
+    ``thinking_horizon`` is a context-block index: thinking recorded before it
+    is never sent again (removing thinking from the start of the chain is the
+    one removal signed thinking allows)."""
+
+    model_config = ConfigDict(extra="forbid")
+    session_id: str
+    ir: Literal["prefix_epoch"] = "prefix_epoch"
+    time: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    epoch_id: str = Field(default_factory=lambda: f"epoch_{uuid4().hex}")
+    phase: Literal["requested", "taken"]
+    reason: PrefixEpochReason
+    thinking_horizon: int = 0
+    collapsed_call_ids: list[str] = Field(default_factory=list)
+    block_render: list[IRBlockRenderState] = Field(default_factory=list)
+    turn: int
+    turn_id: str
+
+
 class IRConfigOverrideRecord(BaseModel, frozen=True):
     model_config = ConfigDict(extra="forbid")
     session_id: str
@@ -983,6 +1026,7 @@ IRRecord = Annotated[
     | IRToolResultTTLRecord
     | IRRuntimeConfigRecord
     | IRToolSurfaceRecord
+    | IRPrefixEpochRecord
     | IRConfigOverrideRecord
     | IRFooterQueueRecord
     | IRFooterDrainRecord

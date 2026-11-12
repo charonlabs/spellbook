@@ -18,7 +18,7 @@ from spellbook.footer import (
 )
 from spellbook.fork import ForkConfig, ForkRunner
 from spellbook.hearth import HearthSettings
-from spellbook.ir_types import IRInboundMessage, IRSkillCatalog
+from spellbook.ir_types import IRInboundMessage, IRPrefixEpochRecord, IRSkillCatalog
 from spellbook.loop import run_loop
 from spellbook.nursery import Nursery
 from spellbook.rehydrator import Rehydrator
@@ -44,6 +44,7 @@ from spellbook.system_response import SystemResponse
 from spellbook.surface_builder import RequestSurfaceBuilder
 from spellbook.tool_surface import (
     TOOL_SURFACE_FOOTER_KEY,
+    diff_tool_schemas,
     footer_already_queued,
     resolve_tool_surface,
 )
@@ -197,6 +198,9 @@ class SessionManager:
             self.cancel_token = None
             await self.session_lifecycle.on_turn_ended(self._ctx, loop_result, turn_id)
             await self._run_forced_sleep_if_needed()
+            # A Sleep that landed during the turn (or the forced floor just
+            # now) re-renders the provider context here, between turns.
+            self.homunculus.take_pending_epoch()
 
     async def _run_forced_sleep_if_needed(self) -> None:
         """Execute the 95% frontier floor only after the active turn has ended."""
@@ -517,8 +521,37 @@ class SessionManager:
             enable_block_detection=profile.block_detection,
             sleep_enabled=config.sleep_enabled,
             analysis_projector=refusal_renderer.project_analysis,
+            prefix_policy=config.prefix_policy,
         )
         await homunculus.rehydrate(rehydrated)
+
+        def _refresh_tool_surface_at_epoch(record: IRPrefixEpochRecord) -> None:
+            # A Sleep epoch rewrites the prefix anyway: the moment to adopt
+            # tool definitions that changed in code since the frame froze.
+            if record.reason not in ("sleep", "forced_sleep"):
+                return
+            current = backend.build_tool_schemas(tool_registry)
+            framed = surface_builder.tool_schemas
+            if current == framed:
+                return
+            surface_builder.set_tool_schemas(current)
+            recorder.write_tool_surface(
+                provider=config.provider, schemas=current, reason="epoch"
+            )
+            diff = diff_tool_schemas(framed, current)
+            if not diff.empty:
+                footer_controller.queue_footer(
+                    text=(
+                        "Your tool definitions were refreshed at this Sleep: "
+                        f"{diff.describe()}."
+                    ),
+                    footer_type="notif",
+                    source="runtime",
+                    key=TOOL_SURFACE_FOOTER_KEY,
+                )
+
+        homunculus.add_epoch_listener(_refresh_tool_surface_at_epoch)
+        homunculus.start_epochs()
         should_manage_skills = profile.should_discover_skills(
             custom_surface.include_tool_categories
             if custom_surface is not None

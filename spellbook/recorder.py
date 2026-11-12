@@ -28,6 +28,7 @@ from .ir_types import (
     IRRecord,
     IRRuntimeConfigRecord,
     IRToolSurfaceRecord,
+    IRPrefixEpochRecord,
     IRSemanticBlock,
     IRSemanticBlockApplyModeRecord,
     IRSemanticBlockArtifact,
@@ -180,6 +181,18 @@ class Recorder:
         )
         self._write_record(record)
         return record
+
+    def write_prefix_epoch(self, record: IRPrefixEpochRecord) -> IRPrefixEpochRecord:
+        """Persist an epoch record built by the Homunculus (stamped here)."""
+        stamped = record.model_copy(
+            update={
+                "session_id": self._session_id,
+                "turn": self._turn,
+                "turn_id": self._curr_turn_id,
+            }
+        )
+        self._write_record(stamped)
+        return stamped
 
     def write_config_override(
         self,
