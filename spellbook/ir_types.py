@@ -332,8 +332,11 @@ RuntimeConfigNamespace = Literal[
     "debug_visibility",
     "hearth",
     "refusal_rendering",
+    "provider_recovery",
 ]
-RuntimeConfigSource = Literal["model", "operator"]
+# "runtime": the harness itself acted (e.g. a provider recovery), neither the
+# entity nor an operator.
+RuntimeConfigSource = Literal["model", "operator", "runtime"]
 RuntimeConfigValue = int | bool | str
 
 

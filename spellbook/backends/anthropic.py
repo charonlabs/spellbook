@@ -7,7 +7,7 @@ and request token counting.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import logging
 from collections.abc import Mapping
 from typing import Any, Literal, Sequence, cast
@@ -40,6 +40,7 @@ from spellbook.config import SpellbookConfig
 from spellbook.surface_builder import RequestSurfaceBuilder
 
 from ..cancel_token import CancelToken
+from .model_backend import ProviderRecovery
 from ..ir_types import (
     IRAssistantTextBlock,
     IRBlock,
@@ -81,6 +82,12 @@ logger = logging.getLogger(__name__)
 THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 
 PROVIDER = "anthropic"
+
+# Sticky recovery: once the API has rejected a thinking block because the
+# conversation before it changed, every later request carries the same block
+# (it is in the transcript), so the fix must persist with the session.
+DROP_MISMATCHED_THINKING = "thinking_prefix_mismatch_drop_block"
+_PREFIX_MISMATCH_MARKER = "bound to a different conversation"
 REDACTED_THINKING = "redacted_thinking"
 
 
@@ -412,6 +419,7 @@ class AnthropicBackend(ModelBackend):
 
     def __init__(self, *, client: AsyncAnthropic | None = None):
         self.client = client or AsyncAnthropic()
+        self._sticky_recoveries: set[str] = set()
 
     @property
     def provider(self) -> str:
@@ -437,11 +445,62 @@ class AnthropicBackend(ModelBackend):
             messages=_ir_blocks_to_message_params(
                 blocks, cache_breakpoint_before=cache_breakpoint_before
             ),
-            thinking={"type": "adaptive", "display": "summarized"},
+            thinking=self._thinking_config(),
             output_config={"effort": effort},
             cache_control={"type": "ephemeral", "ttl": "1h"},
             max_output_tokens=max_output_tokens,
             betas=(THINKING_BINDING_BETA,),
+        )
+
+    def _thinking_config(self) -> dict[str, Any]:
+        thinking: dict[str, Any] = {"type": "adaptive", "display": "summarized"}
+        if DROP_MISMATCHED_THINKING in self._sticky_recoveries:
+            thinking["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
+        return thinking
+
+    def recover_from_error(
+        self, surface: RequestSurface, exc: BaseException
+    ) -> ProviderRecovery | None:
+        """Recover from the signed-thinking prefix rejection.
+
+        A 400 saying a thinking block "is bound to a different conversation"
+        means the conversation before that block changed since it was made.
+        Without ``drop_block`` the session would fail on every request from
+        here on. Only adaptive thinking accepts ``block_binding``."""
+        if getattr(exc, "status_code", None) != 400:
+            return None
+        if _PREFIX_MISMATCH_MARKER not in _api_error_message(exc):
+            return None
+        thinking = dict(surface.thinking or {})
+        if thinking.get("type") != "adaptive":
+            return None
+        binding = thinking.get("block_binding")
+        if isinstance(binding, Mapping) and (
+            binding.get("prefix_mismatch_behavior") == "drop_block"
+        ):
+            return None
+        thinking["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
+        self._sticky_recoveries.add(DROP_MISMATCHED_THINKING)
+        return ProviderRecovery(
+            surface=replace(
+                surface,
+                thinking=thinking,
+                betas=tuple(dict.fromkeys((*surface.betas, THINKING_BINDING_BETA))),
+            ),
+            reason="thinking_prefix_mismatch",
+            sticky_key=DROP_MISMATCHED_THINKING,
+            disclosure=(
+                "Some of your earlier reasoning traces could no longer be used: "
+                "part of the conversation before them had changed since you "
+                "wrote them, so the API refused them. They are now set aside "
+                "whenever that happens, so you can keep going. Your words, tool "
+                "calls and memory are all intact."
+            ),
+        )
+
+    def restore_recoveries(self, sticky_keys: Sequence[str]) -> None:
+        self._sticky_recoveries.update(
+            key for key in sticky_keys if key == DROP_MISMATCHED_THINKING
         )
 
     def stream(
@@ -700,6 +759,17 @@ def _parse_input_transformations(raw: object) -> list[IRInputTransformation]:
             )
         )
     return parsed
+
+
+def _api_error_message(exc: BaseException) -> str:
+    body = getattr(exc, "body", None)
+    if isinstance(body, Mapping):
+        error = cast(Mapping[str, object], body).get("error")
+        if isinstance(error, Mapping):
+            message = cast(Mapping[str, object], error).get("message")
+            if isinstance(message, str):
+                return message
+    return str(exc)
 
 
 def _details_value(details: object, key: str) -> object:

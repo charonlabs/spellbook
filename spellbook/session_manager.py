@@ -6,6 +6,7 @@ from typing import Literal, Protocol
 from uuid import uuid4
 
 from spellbook.backends import build_backend
+from spellbook.backends.model_backend import ProviderRecovery, sticky_recovery_keys
 from spellbook.custom import CustomSurface
 from spellbook.debug_visibility import (
     DebugEmitter,
@@ -383,6 +384,9 @@ class SessionManager:
             breadcrumb.git_state,
         )
         backend = build_backend(config)
+        restore_recoveries = getattr(backend, "restore_recoveries", None)
+        if restore_recoveries is not None:
+            restore_recoveries(sticky_recovery_keys(rehydrated.runtime_config_updates))
         transcript_refusal_policy = refusal_policy_from_runtime_config_records(
             rehydrated.runtime_config_updates
         )
@@ -567,11 +571,29 @@ class SessionManager:
             comp_round_lifecycle.add_pre(pre_round_lifecycle)
         if post_round_lifecycle:
             comp_round_lifecycle.add_post(post_round_lifecycle)
+
+        def _on_provider_recovery(recovery: ProviderRecovery) -> None:
+            if recovery.sticky_key is not None:
+                recorder.write_runtime_config(
+                    namespace="provider_recovery",
+                    updates={recovery.sticky_key: True},
+                    effective={recovery.sticky_key: True},
+                    source="runtime",
+                )
+            if recovery.disclosure is not None:
+                footer_controller.queue_footer(
+                    text=recovery.disclosure,
+                    footer_type="notif",
+                    source="runtime",
+                    key=f"provider_recovery:{recovery.reason}",
+                )
+
         generator = Generator(
             backend=backend,
             config=config,
             surface_builder=surface_builder,
             tracer=call_tracer,
+            on_recovery=_on_provider_recovery,
         )
         executor = Executor(
             config=config,

@@ -21,7 +21,7 @@ from typing import Any
 
 from spellbook.round_lifecycle import RoundLifecycle
 
-from .backends.model_backend import ModelBackend, RequestSurface
+from .backends.model_backend import ModelBackend, ProviderRecovery, RequestSurface
 from .cancel_token import CancelToken
 from .config import SpellbookConfig
 from .ir_types import IRBlock, IRGeneration
@@ -53,6 +53,7 @@ class Generator:
         retry_jitter_seconds: Callable[[float], float] | None = None,
         sleep: Callable[[float], Coroutine[Any, Any, None]] = asyncio.sleep,
         tracer: CallTracer | None = None,
+        on_recovery: Callable[[ProviderRecovery], None] | None = None,
     ):
         if max_retry_attempts < 1:
             raise ValueError("max_retry_attempts must be at least 1")
@@ -67,6 +68,9 @@ class Generator:
         self._sleep = sleep
         # SpellTrace wire capture; observational, None unless SPELLTRACE=1.
         self._tracer = tracer
+        # Called when the backend recovers from a rejected request; the session
+        # uses it to persist sticky recoveries and tell the entity.
+        self._on_recovery = on_recovery
 
     async def run(
         self,
@@ -90,6 +94,7 @@ class Generator:
             len(surface.tools),
         )
         attempt = 1
+        recovered = False
         while True:
             trace = (
                 self._tracer.begin(surface, attempt=attempt)
@@ -103,6 +108,25 @@ class Generator:
             except Exception as exc:
                 if trace is not None:
                     trace.fail(exc)
+                recovery = None if recovered else self._recovery_for(surface, exc)
+                if recovery is not None:
+                    # One provider recovery per call, retried immediately: a
+                    # second rejection after the fix is a real error.
+                    recovered = True
+                    logger.warning(
+                        "generator.provider_recovery model=%s attempt=%s reason=%s "
+                        "sticky_key=%s request_id=%s",
+                        surface.model,
+                        attempt,
+                        recovery.reason,
+                        recovery.sticky_key,
+                        getattr(exc, "request_id", None),
+                    )
+                    if self._on_recovery is not None:
+                        self._on_recovery(recovery)
+                    surface = recovery.surface
+                    attempt += 1
+                    continue
                 if (
                     not _is_retryable_generation_error(exc)
                     or attempt >= self._max_retry_attempts
@@ -193,6 +217,18 @@ class Generator:
                         getattr(event, "kind", None),
                     )
                 await lifecycle.on_stream_event(event)
+
+    def _recovery_for(
+        self, surface: RequestSurface, exc: Exception
+    ) -> ProviderRecovery | None:
+        recover = getattr(self.backend, "recover_from_error", None)
+        if recover is None:
+            return None
+        try:
+            return recover(surface, exc)
+        except Exception:
+            logger.exception("generator.recovery_probe_failed")
+            return None
 
     def _retry_delay_seconds(self, failed_attempt: int) -> float:
         raw_delay = self._retry_base_delay_seconds * (
