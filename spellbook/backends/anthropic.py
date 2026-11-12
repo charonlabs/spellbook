@@ -482,7 +482,8 @@ class AnthropicBackend(ModelBackend):
         clearing = self._server_tool_clearing
         if clearing is not None:
             betas = (*betas, CONTEXT_MANAGEMENT_BETA)
-            context_management = {"edits": [clearing.edit()]}
+            tool_uses = len(clearing.counted_calls(blocks))
+            context_management = {"edits": [clearing.edit(tool_uses)]}
             clearing_frontier = clearing.frontier_index(blocks)
         return RequestSurface(
             model=model,

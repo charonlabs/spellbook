@@ -32,7 +32,6 @@ from spellbook.homunculus.common import (
 from spellbook.homunculus.gas_gauge import GasGauge
 from spellbook.homunculus.planner import ForcedSleepHistory, Planner
 from spellbook.homunculus.prefix_epoch import (
-    CLEARING_WARNING_FOOTER_KEY,
     SERVER_CLEARING_FOOTER_KEY,
     PREFIX_EPOCH_FOOTER_KEY,
     EpochSnapshot,
@@ -1002,37 +1001,6 @@ class Homunculus:
         """Absorb an execution's output"""
         await self.integrate_context_blocks(execution.blocks)
         self._ttl_registry.observe_execution(execution)
-        self._preempt_clearing_warning()
-
-    def _preempt_clearing_warning(self) -> None:
-        """Speak before the server does.
-
-        On the request where uncleared tool uses reach the trigger, the API
-        appends its own notice telling the model to write down anything it
-        needs before old results are cleared. That text never enters our
-        transcript, and its advice doesn't fit Spellbook. The next request is
-        predictable, so a harness note rides along with it: the notice
-        verbatim (so the transcript holds what the entity will read) and why
-        no scramble is needed."""
-        clearing = self._server_tool_clearing
-        epoch = self.epoch
-        if clearing is None or epoch is None:
-            return
-        tool_uses = len(clearing.counted_calls(self._render_epoch_context(epoch)))
-        if not clearing.warns(tool_uses):
-            return
-        self._footer_c.queue_footer(
-            text=(
-                "The API will add a notice after your latest tool result that reads: "
-                f'"{clearing.expected_warning()}". In Spellbook you needn\'t act '
-                "on it: cleared results keep their full output in your transcript "
-                "(large ones in tool-outputs/), and Recall and ReflectToolResults "
-                "still reach them."
-            ),
-            footer_type="notif",
-            source="runtime",
-            key=CLEARING_WARNING_FOOTER_KEY,
-        )
 
     async def maybe_rerender(self) -> list[IRBlock] | None:
         if not self._should_rerender:

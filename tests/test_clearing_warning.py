@@ -12,19 +12,10 @@ from spellbook.backends.model_backend import ModelBackend, RequestSurface
 from spellbook.cancel_token import CancelToken
 from spellbook.config import SpellbookConfig
 from spellbook.generator import Generator
-from spellbook.ir_types import (
-    IRAssistantTextBlock,
-    IRExecution,
-    IRGeneration,
-    IRToolCallBlock,
-    IRToolResultBlock,
-    IRToolTextBlock,
-    IRUserTextBlock,
-)
+from spellbook.ir_types import IRAssistantTextBlock, IRGeneration, IRUserTextBlock
 from spellbook.round_lifecycle import RoundLifecycle
 from spellbook.server_clearing import ServerToolClearing
 from spellbook.surface_builder import RequestSurfaceBuilder
-from tests.test_prefix_epoch import _homunculus, _pending_footer_text, _rehydrated
 from tests.test_provider_recovery import _APIStatusError, _Stream
 from tests.test_server_clearing import _rounds
 
@@ -40,43 +31,69 @@ def test_expected_warning_matches_the_probe_quote_verbatim() -> None:
     assert ServerToolClearing().expected_warning() == P3_QUOTE
 
 
-async def _execute_round(tmp_path: Path, rounds_before: int):
-    blocks = _rounds(rounds_before)
-    pending_call = IRToolCallBlock(call_id="cnext", tool="Read", input={})
-    homunculus, _ = _homunculus(tmp_path)
-    homunculus._server_tool_clearing = ServerToolClearing()
-    await homunculus.rehydrate(_rehydrated(tmp_path, [*blocks, pending_call]))
-    homunculus.start_epochs()
-    await homunculus.integrate_execution(
-        IRExecution(
-            blocks=[
-                IRToolResultBlock(
-                    call_id="cnext", tool="Read", content=[IRToolTextBlock(text="r")]
-                )
-            ]
-        )
-    )
-    return homunculus
+# --- never send the warning request -----------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_note_rides_with_the_request_that_carries_the_warning(
-    tmp_path: Path,
+def _trigger_keep(edit: dict[str, Any]) -> tuple[int, int]:
+    return edit["trigger"]["value"], edit["keep"]["value"]
+
+
+def test_edit_shifts_by_one_only_at_the_warning_state() -> None:
+    clearing = ServerToolClearing()  # T=20, K=8
+    assert _trigger_keep(clearing.edit(19)) == (20, 8)
+    assert _trigger_keep(clearing.edit(20)) == (21, 9)  # uncleared 20 == T
+    assert _trigger_keep(clearing.edit(21)) == (20, 8)
+    assert _trigger_keep(clearing.edit(33)) == (21, 9)  # next cycle: 33 - 13 == T
+    assert _trigger_keep(clearing.edit()) == (20, 8)
+
+
+@pytest.mark.parametrize(("trigger", "keep"), [(20, 8), (12, 8), (30, 3), (5, 4)])
+def test_shift_clears_the_identical_set_and_never_warns(
+    trigger: int, keep: int
 ) -> None:
-    homunculus = await _execute_round(tmp_path, rounds_before=19)  # next request: M=20
-    text = _pending_footer_text(homunculus, "server_clearing_warning")
-    assert text is not None
-    assert P3_QUOTE in text
-    assert "needn't act" in text
+    clearing = ServerToolClearing(trigger=trigger, keep=keep)
+    shifted = ServerToolClearing(trigger=trigger + 1, keep=keep + 1)
+    warning_states = [m for m in range(0, 400) if clearing.warns(m)]
+    assert warning_states  # every cycle passes through one
+    for m in warning_states:
+        assert shifted.cleared_count(m) == clearing.cleared_count(m)
+        assert not shifted.warns(m)
 
 
-@pytest.mark.asyncio
-async def test_no_note_one_request_early(tmp_path: Path) -> None:
-    homunculus = await _execute_round(tmp_path, rounds_before=18)  # next request: M=19
-    assert _pending_footer_text(homunculus, "server_clearing_warning") is None
+def test_backend_shifts_the_warning_request_without_moving_the_frontier() -> None:
+    backend = AnthropicBackend(
+        client=cast(AsyncAnthropic, SimpleNamespace()),
+        server_tool_clearing=ServerToolClearing(),
+    )
+
+    def surface(rounds: int) -> RequestSurface:
+        return backend.build_request_surface(
+            model="claude-opus-5-5",
+            system="s",
+            blocks=_rounds(rounds),
+            tools=[],
+            max_output_tokens=1024,
+            effort="high",
+        )
+
+    at_warning = cast(dict[str, Any], surface(33).context_management)["edits"][0]
+    before = cast(dict[str, Any], surface(32).context_management)["edits"][0]
+    assert _trigger_keep(at_warning) == (21, 9)
+    assert _trigger_keep(before) == (20, 8)
+    # Same cleared set => same parked breakpoint (on c013) both times.
+    for rounds in (32, 33):
+        marked = [
+            part["id"]
+            for message in cast(list[Any], surface(rounds).messages)
+            for part in message["content"]
+            if isinstance(part, dict)
+            and part.get("type") == "tool_use"
+            and "cache_control" in part
+        ]
+        assert marked == ["c013"]
 
 
-# --- opaque 400 retry --------------------------------------------------------------
+# --- opaque 400 retry (defense in depth) ---------------------------------------------
 
 
 def _surface() -> RequestSurface:

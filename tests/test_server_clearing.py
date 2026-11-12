@@ -50,7 +50,9 @@ def _rounds(
                 IRToolResultBlock(
                     call_id=f"c{k:03d}",
                     tool=tool,
-                    content=[IRToolTextBlock(text=f"page {k}\n" * 3)],
+                    content=[
+                        IRToolTextBlock(text=f"page {k}: " + "lorem ipsum dolor " * 4)
+                    ],
                 )
             )
             k += 1
@@ -86,8 +88,66 @@ def test_excluded_tools_are_invisible_to_the_counter() -> None:
     for k in range(22):  # every 3rd call excluded: 15 counted, 7 recall
         tool = "recall" if k % 3 == 2 else "fetch"
         blocks.append(IRToolCallBlock(call_id=f"c{k}", tool=tool, input={}))
+        blocks.append(_result(f"c{k}", "x" * 60, tool=tool))
     assert len(probe.cleared_call_ids(blocks)) == 5
     assert probe.cleared_call_ids(blocks[:16]) == []  # 11 counted <= 12
+
+
+def _result(call_id: str, text: str | None, *, tool: str = "Read", image: bool = False):
+    from spellbook.ir_types import IRImageBase64Source, IRImageBlock
+
+    content: list[Any] = [] if text is None else [IRToolTextBlock(text=text)]
+    if image:
+        content.append(
+            IRImageBlock(
+                origin="tool",
+                source=IRImageBase64Source(media_type="image/png", data="AAAA"),
+            )
+        )
+    return IRToolResultBlock(call_id=call_id, tool=tool, content=content)
+
+
+@pytest.mark.parametrize(
+    ("text", "image", "counted"),
+    [
+        ("x" * 46, False, False),  # probed: invisible
+        ("x" * 47, False, True),  # probed: counted
+        ("File written successfully.", False, False),
+        ("", False, True),  # probed: empty results are counted
+        (None, False, True),
+        ("ok", True, True),  # probed: anything with an image is counted
+    ],
+)
+def test_short_text_results_are_invisible_like_the_server(
+    text: str | None, image: bool, counted: bool
+) -> None:
+    from spellbook.server_clearing import server_counts_result
+
+    assert server_counts_result(_result("c", text, image=image)) is counted
+
+
+def test_split_text_blocks_sum_their_length() -> None:
+    from spellbook.server_clearing import server_counts_result
+
+    block = IRToolResultBlock(
+        call_id="c",
+        tool="Read",
+        content=[IRToolTextBlock(text="x" * 24), IRToolTextBlock(text="x" * 23)],
+    )
+    assert server_counts_result(block)  # probed: 24 + 23 counted
+
+
+def test_invisible_results_shift_the_count_like_the_probe() -> None:
+    # Probe: 13 short results then 20 long ones -> only 20 counted (warning state).
+    clearing = ServerToolClearing()
+    blocks: list[IRBlock] = []
+    for k in range(33):
+        blocks.append(IRToolCallBlock(call_id=f"c{k}", tool="Read", input={}))
+        blocks.append(_result(f"c{k}", "short" if k < 13 else "x" * 200))
+    calls = clearing.counted_calls(blocks)
+    assert len(calls) == 20
+    assert clearing.warns(len(calls))
+    assert clearing.cleared_call_ids(blocks) == []
 
 
 def test_frontier_parks_on_first_uncleared_tool_use() -> None:
