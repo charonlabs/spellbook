@@ -368,9 +368,8 @@ async def test_executor_refuses_visible_but_disallowed_tools(tmp_path: Path) -> 
         assert block.is_error
         text = cast(IRToolTextBlock, block.content[0]).text
         assert text.startswith(f"{name} is not available inside this fork.")
-        assert "Read, Reflect, ReflectToolResults, Recall" in text or all(
-            n in text for n in ("Read", "Reflect", "ReflectToolResults", "Recall")
-        )
+        assert all(n in text for n in ("Read", "Reflect", "Recall"))
+        assert "ReflectToolResults" not in text
 
 
 # ---- 3B. Explicit breakpoint at the end of the shared prefix -----------------------

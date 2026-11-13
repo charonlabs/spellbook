@@ -70,11 +70,16 @@ class ToolSurfaceResolution:
         if self.diff is None or self.diff.empty:
             return None
         if self.refresh_pending:
+            removed_note = (
+                " Removed tools stay listed until then but decline if called."
+                if self.diff.removed
+                else ""
+            )
             return (
                 "Your tool definitions changed in code since this session was "
                 f"framed ({self.diff.describe()}). You keep the definitions you "
                 "have until your next Sleep, which refreshes them — keeping the "
-                "frame stable keeps your reasoning valid."
+                f"frame stable keeps your reasoning valid.{removed_note}"
             )
         return (
             f"Your tool definitions changed since you last ran: {self.diff.describe()}."

@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Any
+from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from pydantic import BaseModel, Field
 
 from spellbook.backends.anthropic import AnthropicBackend
+from spellbook.cancel_token import CancelToken
+from spellbook.config import SpellbookConfig
 from spellbook.custom import CustomSurface
-from spellbook.ir_types import IRToolTextBlock
+from spellbook.executor import Executor
+from spellbook.ir_types import IRToolCallBlock, IRToolTextBlock
 from spellbook.tools.common import (
     Tool,
     ToolExecutionResult,
@@ -402,13 +406,9 @@ class TestToolSurfaces:
             sleep_enabled=True,
         )
 
-        assert fork.call_allowlist == {
-            "Read",
-            "Reflect",
-            "ReflectToolResults",
-            "Recall",
-        }
+        assert fork.call_allowlist == {"Read", "Reflect", "Recall"}
         for visible_only in (
+            "ReflectToolResults",
             "Write",
             "Edit",
             "Bash",
@@ -531,6 +531,45 @@ class TestPrefixPolicyGating:
     def test_gated_tools_stay_known(self) -> None:
         for name in _LEGACY_ONLY:
             assert KNOWN_TOOL_REGISTRY.get(name) is not None
+
+    def test_epoch_registry_explains_withheld_tools(self) -> None:
+        epoch = ToolRegistry.build(None, surface="main", prefix_policy="epoch")
+        legacy = ToolRegistry.build(None, surface="main")
+        for name in _LEGACY_ONLY:
+            reason = epoch.withheld_reason(name)
+            assert reason is not None and reason.startswith(name)
+            assert "next Sleep" in reason
+            assert legacy.withheld_reason(name) is None
+        assert epoch.withheld_reason("Nonsense") is None
+        quantum = ToolRegistry.build(None, surface="quantum", prefix_policy="epoch")
+        assert quantum.withheld == epoch.withheld
+
+    @pytest.mark.asyncio
+    async def test_executor_answers_a_withheld_call_with_its_reason(
+        self, tmp_path: Path
+    ) -> None:
+        """An epoch session framed before the gate still lists Forget until
+        its next Sleep; calling it must explain, not just say 'unknown'."""
+        executor = Executor(
+            SpellbookConfig(cwd=tmp_path, prefix_policy="epoch"),
+            tmp_path / "t.jsonl",
+            ToolRegistry.build(None, surface="main", prefix_policy="epoch"),
+        )
+        result = await executor.run(
+            [
+                IRToolCallBlock(
+                    origin="model", call_id="f", tool="Forget", input={"block_idx": 0}
+                ),
+                IRToolCallBlock(origin="model", call_id="x", tool="Nonsense", input={}),
+            ],
+            CancelToken(),
+        )
+        withheld, unknown = result.blocks
+        assert withheld.is_error and unknown.is_error
+        withheld_text = cast(IRToolTextBlock, withheld.content[0]).text
+        unknown_text = cast(IRToolTextBlock, unknown.content[0]).text
+        assert "no longer one of your tools" in withheld_text
+        assert unknown_text == "'Nonsense' is not a valid tool name."
 
 
 class TestKnownUniverseCompleteness:

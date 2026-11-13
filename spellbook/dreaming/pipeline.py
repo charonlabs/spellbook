@@ -655,8 +655,8 @@ async def _run_director_task(task: DirectorTask) -> DirectorResult:
 
 
 DREAM_CALLABLE_TOOLS_LINE = (
-    "In this dream you can read and remember: Read, Reflect, ReflectToolResults "
-    "and Recall are the tools you can call. Everything else you see listed stays "
+    "In this dream you can read and remember: Read, Reflect and Recall are the "
+    "tools you can call. Everything else you see listed stays "
     "with your waking self and will decline if called, so the chapter is written "
     "here and given back as your reply."
 )

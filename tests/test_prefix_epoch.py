@@ -187,6 +187,10 @@ async def test_adopting_epoch_policy_keeps_thinking_and_discloses(
     assert thinking in await homunculus.render_context([])
     text = _pending_footer_text(homunculus, "prefix_epoch")
     assert text is not None and "append-only between Sleeps" in text
+    # Forget/ForgetToolResult are legacy-only; the disclosure names what remains.
+    assert "Forget" not in text
+    for tool in ("Sleep", "Pin", "Reflect", "Recall"):
+        assert tool in text
 
 
 # --- append-only between epochs ------------------------------------------------

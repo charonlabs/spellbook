@@ -92,9 +92,26 @@ class ToolRegistry(BaseModel, frozen=True):
     # None: every listed tool is callable. Otherwise only these names are;
     # the rest stay on the request surface but are refused at call time.
     call_allowlist: frozenset[str] | None = None
+    # Tools this binary knows but deliberately left off this surface (the
+    # legacy-only context tools under the epoch policy). An epoch session
+    # framed before they were withheld still *lists* them until its next
+    # Sleep refreshes the frame, so a call gets an explanation, not a bare
+    # unknown-tool error.
+    withheld: frozenset[str] = frozenset()
 
     def is_callable(self, name: str) -> bool:
         return self.call_allowlist is None or name in self.call_allowlist
+
+    def withheld_reason(self, name: str) -> str | None:
+        if name not in self.withheld:
+            return None
+        return (
+            f"{name} is no longer one of your tools: Sleep settles your memory "
+            "blocks and old tool results are cleared automatically (their full "
+            "output stays in tool-outputs/). It is still listed only because "
+            "your tool definitions hold steady until your next Sleep, which "
+            "refreshes them. Reflect, Recall and Pin are here for you."
+        )
 
     @property
     def tool_names(self) -> set[str]:
@@ -125,6 +142,7 @@ class ToolRegistry(BaseModel, frozen=True):
     ) -> "ToolRegistry":
         if surface == "custom" and custom is None:
             raise ValueError("Custom tool surfaces require a CustomSurface.")
+        withheld = LEGACY_ONLY_TOOL_NAMES if prefix_policy == "epoch" else frozenset()
         if custom is not None:
             if surface != "custom":
                 raise ValueError(f"Found surface={surface} instead of `custom`.")
@@ -141,7 +159,7 @@ class ToolRegistry(BaseModel, frozen=True):
                 in resolve_tool_categories(custom.include_tool_categories)
             ]
             custom_tools.extend(custom.tools)
-            return cls(tools=custom_tools)
+            return cls(tools=custom_tools, withheld=withheld)
         if surface == "quantum":
             # Mirror the parent's main surface exactly — same tools, same
             # order, same category filter — and restrict calls instead.
@@ -156,6 +174,7 @@ class ToolRegistry(BaseModel, frozen=True):
             return cls(
                 tools=mirror.tools,
                 call_allowlist=QUANTUM_CALLABLE_TOOL_NAMES & mirror.tool_names,
+                withheld=mirror.withheld,
             )
         surface_tools = _tools_for_surface(
             surface,
@@ -164,13 +183,15 @@ class ToolRegistry(BaseModel, frozen=True):
             sleep_enabled=sleep_enabled,
             prefix_policy=prefix_policy,
         )
+        if surface != "main":
+            withheld = frozenset()
         if categories is None and surface != "main":
             return cls(tools=surface_tools)
         resolved_categories = resolve_tool_categories(categories)
         filtered_tools = [
             tool for tool in surface_tools if tool.category in resolved_categories
         ]
-        return cls(tools=filtered_tools)
+        return cls(tools=filtered_tools, withheld=withheld)
 
 
 def resolve_tool_categories(categories: AbstractSet[str] | None) -> set[str]:
@@ -222,10 +243,11 @@ BLOCK_SUMMARIZER_TOOLS: list[Tool[Any]] = [SUMMARIZE_TOOL]
 # tool list (see ``ToolRegistry.build``): adding or removing any tool would
 # change the cached request prefix for every fork. Results come back as the
 # fork's final text, so no fork-only tool (e.g. SubmitResult) is exposed.
+# Only tools every prefix policy mounts, so the dream contract (and its
+# prompt line) is one fixed set: ReflectToolResults is legacy-only.
 QUANTUM_CALLABLE_TOOLS: list[Tool[Any]] = [
     READ_TOOL,
     REFLECT_TOOL,
-    REFLECT_TOOL_RESULTS_TOOL,
     RECALL_TOOL,
 ]
 QUANTUM_CALLABLE_TOOL_NAMES = frozenset(tool.name for tool in QUANTUM_CALLABLE_TOOLS)

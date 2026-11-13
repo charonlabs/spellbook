@@ -110,6 +110,20 @@ def test_epoch_keeps_frozen_frame_until_next_sleep() -> None:
     assert res.record_reason is None
     assert res.refresh_pending is True
     assert res.footer_text is not None and "next Sleep" in res.footer_text
+    assert "decline if called" not in res.footer_text
+
+
+def test_epoch_footer_warns_that_removed_tools_decline() -> None:
+    res = resolve_tool_surface(
+        provider="anthropic",
+        current=[A],
+        frozen=_frozen([A, B]),
+        policy="epoch",
+        is_new_session=False,
+    )
+    assert res.footer_text is not None
+    assert "removed Beta" in res.footer_text
+    assert "decline if called" in res.footer_text
 
 
 def test_provider_switch_rerenders_without_a_misleading_diff() -> None:

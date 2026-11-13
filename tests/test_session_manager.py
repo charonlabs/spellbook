@@ -727,12 +727,7 @@ class TestSessionProfileBuild:
         assert [t.name for t in manager.tool_registry.tools] == [
             t.name for t in main.tools
         ]
-        assert manager.tool_registry.call_allowlist == {
-            "Read",
-            "Reflect",
-            "ReflectToolResults",
-            "Recall",
-        }
+        assert manager.tool_registry.call_allowlist == {"Read", "Reflect", "Recall"}
         assert isinstance(manager.executor.meta, QuantumForkToolMetadata)
         assert _round_lifecycle_names(manager) == [
             "RecordingRoundLifecycle",

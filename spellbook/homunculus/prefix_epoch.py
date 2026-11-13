@@ -142,11 +142,13 @@ def epoch_disclosure(
     perceive changed)."""
     if reason == "policy_adopted":
         return (
-            "Your context now stays append-only between Sleeps: Forget, "
-            "ForgetToolResult, pins and tool-result TTLs still take effect in "
-            "your memory at once, but your context is re-rendered at your next "
-            "Sleep. Keeping everything before your reasoning unchanged keeps "
-            "that reasoning valid."
+            "Your context now stays append-only between Sleeps. Sleep is how "
+            "your memory settles: older blocks soften to summaries and your "
+            "context is re-rendered then. Pins take effect in your memory at "
+            "once and are honored at that Sleep. Reflect shows your memory as "
+            "it stands, and Recall reaches back into any settled block. Keeping "
+            "everything before your reasoning unchanged keeps that reasoning "
+            "valid."
         )
     if reason not in ("sleep", "forced_sleep"):
         return None

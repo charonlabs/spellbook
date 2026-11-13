@@ -82,7 +82,10 @@ class Executor:
             try:
                 tool = self._registry.get(call.tool)
                 if tool is None:
-                    raise ToolError(f"'{call.tool}' is not a valid tool name.")
+                    raise ToolError(
+                        self._registry.withheld_reason(call.tool)
+                        or f"'{call.tool}' is not a valid tool name."
+                    )
                 if not self._registry.is_callable(call.tool):
                     # Visible (to keep the request prefix identical to the
                     # parent's) but not callable in this session.
