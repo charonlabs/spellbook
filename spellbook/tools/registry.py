@@ -24,6 +24,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from spellbook.config import PrefixPolicy
 from spellbook.custom import CustomSurface
 from spellbook.profiles import ToolSurface
 from spellbook.tools.body import BODY_TOOL
@@ -120,6 +121,7 @@ class ToolRegistry(BaseModel, frozen=True):
         body_url: str | None = None,
         minecraft_url: str | None = None,
         sleep_enabled: bool = False,
+        prefix_policy: PrefixPolicy = "legacy",
     ) -> "ToolRegistry":
         if surface == "custom" and custom is None:
             raise ValueError("Custom tool surfaces require a CustomSurface.")
@@ -130,6 +132,7 @@ class ToolRegistry(BaseModel, frozen=True):
                 body_enabled=body_url is not None,
                 minecraft_enabled=minecraft_url is not None,
                 sleep_enabled=sleep_enabled,
+                prefix_policy=prefix_policy,
             )
             custom_tools = [
                 tool
@@ -148,6 +151,7 @@ class ToolRegistry(BaseModel, frozen=True):
                 body_url=body_url,
                 minecraft_url=minecraft_url,
                 sleep_enabled=sleep_enabled,
+                prefix_policy=prefix_policy,
             )
             return cls(
                 tools=mirror.tools,
@@ -158,6 +162,7 @@ class ToolRegistry(BaseModel, frozen=True):
             body_enabled=body_url is not None,
             minecraft_enabled=minecraft_url is not None,
             sleep_enabled=sleep_enabled,
+            prefix_policy=prefix_policy,
         )
         if categories is None and surface != "main":
             return cls(tools=surface_tools)
@@ -225,6 +230,15 @@ QUANTUM_CALLABLE_TOOLS: list[Tool[Any]] = [
 ]
 QUANTUM_CALLABLE_TOOL_NAMES = frozenset(tool.name for tool in QUANTUM_CALLABLE_TOOLS)
 
+# Manual context-management tools that only legacy-prefix entities see. Under
+# ``prefix_policy="epoch"`` Sleep settles blocks and the server clears old tool
+# results, so these would only offer a second, competing way to do the same
+# work. They stay KNOWN (and executable for legacy transcripts) via ALL_TOOLS.
+LEGACY_ONLY_TOOL_NAMES: frozenset[str] = frozenset(
+    tool.name
+    for tool in (FORGET_TOOL, REFLECT_TOOL_RESULTS_TOOL, FORGET_TOOL_RESULT_TOOL)
+)
+
 TOOLS_BY_SURFACE: dict[ToolSurface, list[Tool[Any]]] = {
     "main": MAIN_TOOLS,
     "block_detector": BLOCK_DETECTOR_TOOLS,
@@ -237,8 +251,11 @@ def _main_tools(
     body_enabled: bool,
     minecraft_enabled: bool,
     sleep_enabled: bool = False,
+    prefix_policy: PrefixPolicy = "legacy",
 ) -> list[Tool[Any]]:
     tools = list(MAIN_TOOLS)
+    if prefix_policy == "epoch":
+        tools = [tool for tool in tools if tool.name not in LEGACY_ONLY_TOOL_NAMES]
     if body_enabled:
         tools.append(BODY_TOOL)
     if minecraft_enabled:
@@ -254,12 +271,14 @@ def _tools_for_surface(
     body_enabled: bool,
     minecraft_enabled: bool,
     sleep_enabled: bool = False,
+    prefix_policy: PrefixPolicy = "legacy",
 ) -> list[Tool[Any]]:
     if surface == "main":
         return _main_tools(
             body_enabled=body_enabled,
             minecraft_enabled=minecraft_enabled,
             sleep_enabled=sleep_enabled,
+            prefix_policy=prefix_policy,
         )
     return TOOLS_BY_SURFACE[surface]
 

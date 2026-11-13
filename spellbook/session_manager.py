@@ -340,6 +340,7 @@ class SessionManager:
                 body_url=config.body_url,
                 minecraft_url=config.minecraft_url,
                 sleep_enabled=config.sleep_enabled,
+                prefix_policy=config.prefix_policy,
             )
             initial_recorder = Recorder(
                 config=config,
@@ -374,6 +375,7 @@ class SessionManager:
             body_url=config.body_url,
             minecraft_url=config.minecraft_url,
             sleep_enabled=config.sleep_enabled,
+            prefix_policy=config.prefix_policy,
         )
         skill_manager = SkillManager(config=config)
         skill_manager.rehydrate(rehydrated)

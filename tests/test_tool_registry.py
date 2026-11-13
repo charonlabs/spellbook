@@ -469,6 +469,70 @@ class TestSleepGating:
         assert {"Sleep", "Body"} <= registry.tool_names
 
 
+_LEGACY_ONLY = {"Forget", "ReflectToolResults", "ForgetToolResult"}
+
+
+class TestPrefixPolicyGating:
+    """Epoch entities let Sleep and server-side clearing manage context, so the
+    manual block/tool-result tools leave their surface (but stay KNOWN)."""
+
+    def test_legacy_main_surface_keeps_manual_context_tools(self) -> None:
+        registry = ToolRegistry.build(categories=None, surface="main")
+        assert _LEGACY_ONLY <= registry.tool_names
+
+    def test_epoch_main_surface_drops_manual_context_tools(self) -> None:
+        registry = ToolRegistry.build(
+            categories=None,
+            surface="main",
+            body_url="http://x",
+            minecraft_url="http://x",
+            sleep_enabled=True,
+            prefix_policy="epoch",
+        )
+        assert not (_LEGACY_ONLY & registry.tool_names)
+        assert {
+            "Reflect",
+            "Recall",
+            "Pin",
+            "Sleep",
+            "Configure",
+            "Show",
+            "Body",
+            "Minecraft",
+            "Read",
+            "Write",
+            "Edit",
+            "Bash",
+        } <= registry.tool_names
+
+    def test_epoch_quantum_mirrors_epoch_main(self) -> None:
+        main = ToolRegistry.build(
+            categories=None, surface="main", sleep_enabled=True, prefix_policy="epoch"
+        )
+        quantum = ToolRegistry.build(
+            categories=None,
+            surface="quantum",
+            sleep_enabled=True,
+            prefix_policy="epoch",
+        )
+        assert [t.name for t in quantum.tools] == [t.name for t in main.tools]
+        assert quantum.call_allowlist is not None
+        assert not (_LEGACY_ONLY & quantum.call_allowlist)
+
+    def test_epoch_custom_surface_drops_manual_context_tools(self) -> None:
+        registry = ToolRegistry.build(
+            surface="custom",
+            custom=CustomSurface(tools=[], include_tool_categories={"memory"}),
+            prefix_policy="epoch",
+        )
+        assert "Reflect" in registry.tool_names
+        assert not (_LEGACY_ONLY & registry.tool_names)
+
+    def test_gated_tools_stay_known(self) -> None:
+        for name in _LEGACY_ONLY:
+            assert KNOWN_TOOL_REGISTRY.get(name) is not None
+
+
 class TestKnownUniverseCompleteness:
     """Night-002 regression: every tool any buildable registry can mount must
     exist in KNOWN_TOOL_REGISTRY, or rehydrating a frame recorded with it
