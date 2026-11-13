@@ -30,6 +30,7 @@ from spellbook.config import (
     HomunculusConfig,
     Provider,
     SpellbookConfig,
+    PrefixPolicy,
 )
 from spellbook.frame_lite import build_system_prompt_with_addenda
 from spellbook.orientation import (
@@ -64,6 +65,7 @@ class EntitySection(_Section):
     idle_footer_threshold_seconds: int = Field(
         default=DEFAULT_IDLE_FOOTER_THRESHOLD_SECONDS, ge=0
     )
+    prefix_policy: PrefixPolicy = "legacy"
     session_type: SessionType = "main"
 
 
@@ -172,6 +174,7 @@ class ServeOverrides:
     minecraft_url: str | None = None
     chorus_url: str | None = None
     chorus_entity_name: str | None = None
+    prefix_policy: PrefixPolicy | None = None
 
 
 def load_entity_file(path: Path | None) -> LoadedEntityFile:
@@ -227,6 +230,7 @@ def build_spellbook_config(
         base_dir=Path.cwd() if overrides.cwd is not None else loaded.base_dir,
         default=Path.cwd(),
     )
+    prefix_policy: PrefixPolicy = _prefer(overrides.prefix_policy, entity.prefix_policy)
     user_name = overrides.user_name or entity.user_name
     system_prompt = compose_system_prompt(
         loaded,
@@ -234,6 +238,7 @@ def build_spellbook_config(
         cwd=cwd,
         user_name=user_name,
         overrides=overrides,
+        prefix_policy=prefix_policy,
     )
     ttl = source.homunculus.ttl
     hom_config = HomunculusConfig(
@@ -262,6 +267,7 @@ def build_spellbook_config(
     minecraft_url = _override_optional_url(overrides.minecraft_url, tools.minecraft_url)
     chorus_url = _chorus_url(overrides, tools)
     chorus_entity_name = _chorus_entity_name(overrides, tools)
+
     _validate_tool_dependencies(
         categories=tool_categories,
         body_url=body_url,
@@ -300,6 +306,7 @@ def build_spellbook_config(
         "cwd": cwd,
         "system_prompt": system_prompt,
         "hom_config": hom_config,
+        "prefix_policy": prefix_policy,
     }
     skill_dirs = _prefer(
         overrides.skill_discovery_dirs, source.discovery.skill_discovery_dirs
@@ -319,6 +326,7 @@ def compose_system_prompt(
     cwd: Path,
     user_name: str,
     overrides: ServeOverrides = ServeOverrides(),
+    prefix_policy: PrefixPolicy | None = None,
 ) -> str:
     """Compose orientation, role, frame, and optional discovered local frame."""
 
@@ -333,6 +341,7 @@ def compose_system_prompt(
         cwd=cwd,
         user_name=user_name,
         base_dir=orientation_base,
+        prefix_policy=prefix_policy or "legacy"
     )
 
     if overrides.role is not None:
@@ -375,15 +384,18 @@ def _build_orientation(
     cwd: Path,
     user_name: str,
     base_dir: Path,
+    prefix_policy: PrefixPolicy | None = None
 ) -> str:
     normalized = value.strip()
+    if prefix_policy is None:
+        prefix_policy = "legacy"
     if normalized == "auto":
         try:
             return build_core_orientation(model, cwd=cwd, user_name=user_name)
         except ValueError:
-            return build_default_orientation(model, cwd=cwd, user_name=user_name)
+            return build_default_orientation(model, cwd=cwd, user_name=user_name, prefix_policy=prefix_policy)
     if normalized == "default":
-        return build_default_orientation(model, cwd=cwd, user_name=user_name)
+        return build_default_orientation(model, cwd=cwd, user_name=user_name, prefix_policy=prefix_policy)
     orientation_path = _resolve_path(Path(normalized), base_dir=base_dir)
     try:
         return build_orientation_from_file(

@@ -14,6 +14,7 @@ from pathlib import Path
 
 ORIENTATION_DIR = Path(__file__).resolve().parent
 DEFAULT_ORIENTATION_FILENAME = "minimal.md"
+DEFAULT_EPOCH_ORIENTATION_FILENAME = "minimal-epoch.md"
 ORIENTATION_BY_MODEL_SLUG = {
     "claude-opus-4-7": "claude-4-7.md",
     "claude-opus-4-6": "claude-4-6.md",
@@ -82,9 +83,15 @@ def build_core_orientation(model: str, *, cwd: Path, user_name: str) -> str:
     )
 
 
-def build_default_orientation(model: str, *, cwd: Path, user_name: str) -> str:
+def build_default_orientation(model: str, *, cwd: Path, user_name: str, prefix_policy: str | None = None) -> str:
     """Render the general harness orientation for any model slug."""
-
+    if prefix_policy == "epoch":
+        return build_orientation_from_file(
+            ORIENTATION_DIR / DEFAULT_EPOCH_ORIENTATION_FILENAME,
+            model=model,
+            cwd=cwd,
+            user_name=user_name,
+        )
     return build_orientation_from_file(
         ORIENTATION_DIR / DEFAULT_ORIENTATION_FILENAME,
         model=model,
