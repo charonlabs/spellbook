@@ -22,6 +22,7 @@ ORIENTATION_BY_MODEL_SLUG = {
 }
 MODEL_ORIENTATION_LINES: dict[str, str] = {
     "claude-fable-5-1": "You are a Claude Mythos 5.1 entity.",
+    "claude-fable-5-2": "You are a Claude Mythos 5.2 entity.",
 }
 
 
