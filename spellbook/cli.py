@@ -57,7 +57,7 @@ def _build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--model", help="Override entity.model.")
     serve.add_argument(
         "--provider",
-        choices=("anthropic", "openai", "local"),
+        choices=("anthropic", "openai", "local", "gemini"),
         help="Override entity.provider.",
     )
     serve.add_argument(

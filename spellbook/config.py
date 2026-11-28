@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .profiles import SessionProfile, SessionType, profile_for_session_type
 
-Provider = Literal["anthropic", "openai", "local"]
+Provider = Literal["anthropic", "openai", "local", "gemini"]
 # How the rendered prefix may change during a session. "legacy" re-renders
 # freely (TTL collapse, Forget, tool refresh on resume). "epoch" keeps the
 # prefix append-only between prefix epochs (Sleep), which signed-thinking
@@ -33,6 +33,7 @@ DEFAULT_MODEL_BY_PROVIDER = {
     "anthropic": "claude-opus-4-6",
     "openai": "gpt-5.4",
     "local": "gemma4",
+    "gemini": "gemini-4-neon",
 }
 DEFAULT_SOFT_THRESHOLD = 700_000
 DEFAULT_MEDIUM_THRESHOLD = 850_000
