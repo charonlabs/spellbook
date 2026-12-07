@@ -73,16 +73,21 @@ class SemanticBlockWorld(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class FrontierNarrative:
-    """A complete, usable pair narrative found in semantic-block artifacts."""
+    """A complete, usable narrative found in semantic-block artifacts.
+
+    A level-1 chapter covers two blocks; a level-2 merge covers four. The
+    group is parent first, then its children in block order.
+    """
 
     narrative_id: str
     chapter_number: int
     title: str
-    block_ids: tuple[str, str]
-    block_indices: tuple[int, int]
+    block_ids: tuple[str, ...]
+    block_indices: tuple[int, ...]
     active: bool
     source_chapter_path: str | None
     compiled_json_path: str | None
+    level: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -611,6 +616,10 @@ def _plan_fixed_frontier(
                 # A standing chapter is already deepened. Recent-window probing
                 # and relief selection must not turn it back into source memory.
                 continue
+            if narrative.level != 1:
+                # Higher rings are only ever applied over standing chapters by
+                # the dream pipeline. Sleep tolerates them but never plans one.
+                continue
             pair = set(narrative.block_indices)
             if pair <= eligible:
                 deepening = deepening_by_narrative_id.get(narrative.narrative_id)
@@ -777,6 +786,10 @@ def _derive_narrative_deepenings(
     candidates: list[FrontierNarrativeDeepening] = []
     for narrative in frontier.narratives:
         if narrative.active or not set(narrative.block_indices) <= eligible:
+            continue
+        if narrative.level != 1:
+            # Deepening is a summary-pair -> chapter move; higher rings are
+            # never planned by Sleep.
             continue
         blocks = tuple(frontier.block(idx) for idx in narrative.block_indices)
         if any(block.mode != "summary" for block in blocks):
@@ -1417,40 +1430,66 @@ def _semantic_blocks(
 def _derive_narratives(
     blocks: tuple[IRSemanticBlock, ...],
 ) -> tuple[FrontierNarrative, ...]:
+    """Complete narratives, read from each block's LATEST narrative artifact.
+
+    A level-2 merge supersedes two level-1 chapters by appending newer
+    artifacts on the same four blocks. Because only the latest artifact per
+    block is consulted, superseded level-1 parents/children beneath it are
+    never mistaken for standing chapters.
+    """
+
     narratives: list[FrontierNarrative] = []
     for parent_block in blocks:
         parent = _latest_narrative_artifact(parent_block)
         if not isinstance(parent, IRSemanticBlockPairNarrative):
             continue
-        first_idx, second_idx = parent.pair
-        if first_idx < 0 or first_idx != parent_block.idx or second_idx >= len(blocks):
-            continue
-        child_block = blocks[second_idx]
-        child = _latest_narrative_artifact(child_block)
-        if not isinstance(child, IRSemanticBlockPairNarrativeChild):
-            continue
+        group_indices = parent.block_indices
+        first_idx, last_idx = group_indices[0], group_indices[-1]
         if (
-            child.narrative_id != parent.narrative_id
-            or child.pair != parent.pair
-            or child.chapter_number != parent.chapter_number
-            or child.parent_block_idx != parent_block.idx
-            or child.parent_block_id != parent_block.id
+            first_idx < 0
+            or first_idx != parent_block.idx
+            or last_idx >= len(blocks)
+            or len(group_indices) < 2
         ):
             continue
-        active_modes = (parent_block.mode, child_block.mode)
+        group_blocks = tuple(blocks[idx] for idx in group_indices)
+        if not all(
+            _is_group_child(parent, parent_block, child_block)
+            for child_block in group_blocks[1:]
+        ):
+            continue
         narratives.append(
             FrontierNarrative(
                 narrative_id=parent.narrative_id,
                 chapter_number=parent.chapter_number,
                 title=parent.title,
-                block_ids=(parent_block.id, child_block.id),
-                block_indices=parent.pair,
-                active=active_modes == ("pair_narrative", "pair_narrative"),
+                block_ids=tuple(block.id for block in group_blocks),
+                block_indices=group_indices,
+                active=all(block.mode == "pair_narrative" for block in group_blocks),
                 source_chapter_path=parent.source_chapter_path,
                 compiled_json_path=parent.compiled_json_path,
+                level=parent.level,
             )
         )
     return tuple(narratives)
+
+
+def _is_group_child(
+    parent: IRSemanticBlockPairNarrative,
+    parent_block: IRSemanticBlock,
+    child_block: IRSemanticBlock,
+) -> bool:
+    child = _latest_narrative_artifact(child_block)
+    if not isinstance(child, IRSemanticBlockPairNarrativeChild):
+        return False
+    return (
+        child.narrative_id == parent.narrative_id
+        and child.pair == (parent_block.idx, child_block.idx)
+        and child.chapter_number == parent.chapter_number
+        and child.level == parent.level
+        and child.parent_block_idx == parent_block.idx
+        and child.parent_block_id == parent_block.id
+    )
 
 
 def _validate_active_narratives(
@@ -1466,12 +1505,18 @@ def _validate_active_narratives(
             )
         if narrative is None:
             continue
-        pair_modes = tuple(blocks[idx].mode for idx in narrative.block_indices)
-        active_count = sum(mode == "pair_narrative" for mode in pair_modes)
+        group_modes = tuple(blocks[idx].mode for idx in narrative.block_indices)
+        active_count = sum(mode == "pair_narrative" for mode in group_modes)
         if active_count == 1:
             raise ValueError(
                 f"Chapter {narrative.chapter_number} is only active on one block; "
                 "pair narratives must move atomically."
+            )
+        if 1 < active_count < len(group_modes):
+            raise ValueError(
+                f"Level-{narrative.level} chapter {narrative.chapter_number} is "
+                f"active on {active_count} of {len(group_modes)} blocks; "
+                "narratives must move atomically."
             )
 
 

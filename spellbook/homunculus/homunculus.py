@@ -59,6 +59,7 @@ from ..ir_types import (
     IRCompactBlockIntent,
     IRExecution,
     IRGeneration,
+    IRSemanticBlock,
     IRSemanticBlockPairNarrative,
     IRSemanticBlockPairNarrativeChild,
     IRSemanticBlockSummary,
@@ -671,30 +672,47 @@ class Homunculus:
         counts: dict[str, IRTokenRangeCount | None] = {}
         semantic_blocks = self._block_manager.semantic_blocks
         for block in semantic_blocks:
+            # The latest narrative artifact is the one that renders. A parent
+            # superseded by a level-2 merge (now beneath a child artifact)
+            # must not be priced as a destination.
             parent = next(
                 (
                     artifact
                     for artifact in reversed(block.artifacts)
-                    if isinstance(artifact, IRSemanticBlockPairNarrative)
+                    if isinstance(
+                        artifact,
+                        IRSemanticBlockPairNarrative
+                        | IRSemanticBlockPairNarrativeChild,
+                    )
                 ),
                 None,
             )
-            if parent is None:
+            if not isinstance(parent, IRSemanticBlockPairNarrative):
                 continue
-            child_idx = parent.pair[1]
-            if child_idx < 0 or child_idx >= len(semantic_blocks):
+            child_indices = parent.block_indices[1:]
+            if any(
+                child_idx < 0 or child_idx >= len(semantic_blocks)
+                for child_idx in child_indices
+            ):
                 continue
-            child_block = semantic_blocks[child_idx]
-            child = next(
-                (
-                    artifact
-                    for artifact in reversed(child_block.artifacts)
-                    if isinstance(artifact, IRSemanticBlockPairNarrativeChild)
-                    and artifact.narrative_id == parent.narrative_id
-                ),
-                None,
-            )
-            if child is None:
+            children: list[
+                tuple[IRSemanticBlock, IRSemanticBlockPairNarrativeChild]
+            ] = []
+            for child_idx in child_indices:
+                child_block = semantic_blocks[child_idx]
+                child = next(
+                    (
+                        artifact
+                        for artifact in reversed(child_block.artifacts)
+                        if isinstance(artifact, IRSemanticBlockPairNarrativeChild)
+                        and artifact.narrative_id == parent.narrative_id
+                    ),
+                    None,
+                )
+                if child is None:
+                    break
+                children.append((child_block, child))
+            if len(children) != len(child_indices):
                 continue
 
             rendered = self._ttl_registry.collapse_blocks(parent.blocks)
@@ -710,7 +728,8 @@ class Homunculus:
                     measured if measured is not None and measured.exact else None
                 )
             counts[block.id] = parent_count
-            counts[child_block.id] = child.toks if child.toks.exact else None
+            for child_block, child in children:
+                counts[child_block.id] = child.toks if child.toks.exact else None
         return counts
 
     def apply_sleep_frontier(

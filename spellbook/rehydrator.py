@@ -323,17 +323,25 @@ class Rehydrator:
                     )
                 case IRSemanticBlockArtifactRecord():
                     block = next(b for b in semantic_blocks if b.id == record.block_id)
-                    new_block = block.model_copy(
-                        update={
-                            "artifacts": block.artifacts + [record.artifact],
-                            "available_modes": block.available_modes
-                            + (
-                                [record.artifact.mode]
-                                if record.artifact.mode not in block.available_modes
-                                else []
-                            ),
-                        }
-                    )
+                    update: dict[str, object] = {
+                        "artifacts": block.artifacts + [record.artifact],
+                        "available_modes": block.available_modes
+                        + (
+                            [record.artifact.mode]
+                            if record.artifact.mode not in block.available_modes
+                            else []
+                        ),
+                    }
+                    if (
+                        block.mode == "pair_narrative"
+                        and record.artifact.mode == "pair_narrative"
+                    ):
+                        # A newer narrative supersedes the one rendering here
+                        # (a level-2 merge lands over two standing chapters
+                        # with no mode change). Render always picks the latest
+                        # narrative artifact, so the block's toks follow it.
+                        update["toks"] = record.artifact.toks
+                    new_block = block.model_copy(update=update)
                     semantic_blocks[block.idx] = new_block
                 case IRSemanticBlockMetricsRecord():
                     block = next(b for b in semantic_blocks if b.id == record.block_id)

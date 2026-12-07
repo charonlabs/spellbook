@@ -41,6 +41,7 @@ from spellbook.ir_types import (
     IRUserTextBlock,
     SemanticBlockApplyModeSource,
     SemanticBlockMode,
+    pair_narrative_group_size,
 )
 from spellbook.nursery import Nursery, NurseryJob, NurseryJobResult
 from spellbook.recorder import Recorder, RecordsPersistedError
@@ -1095,10 +1096,28 @@ class BlockManager:
         # TODO: make this TTL or something like that
         block = self._get_block_by_idx(idx)
         if block.mode == "pair_narrative":
-            chapter = self._pair_narrative_artifact(block).chapter_number
+            artifact = self._pair_narrative_artifact(block)
+            chapter = artifact.chapter_number
+            if artifact.level == 1:
+                raise ValueError(
+                    f"Block {idx} is rendered as chapter {chapter} pair narrative memory. "
+                    f"Use Recall(chapter={chapter}) to recall the original source blocks."
+                )
+            # Recall(chapter=N) addresses level-1 chapters (two blocks each);
+            # point at the level-1 chapter that holds this block's source.
+            source_chapter = idx // 2 + 1
+            group_first = artifact.pair[0]
+            group_size = pair_narrative_group_size(artifact.level)
+            source_chapters = ", ".join(
+                f"Recall(chapter={number})"
+                for number in range(
+                    group_first // 2 + 1, (group_first + group_size) // 2 + 1
+                )
+            )
             raise ValueError(
-                f"Block {idx} is rendered as chapter {chapter} pair narrative memory. "
-                f"Use Recall(chapter={chapter}) to recall the original source blocks."
+                f"Block {idx} is rendered as {_narrative_label(artifact)} narrative "
+                f"memory. Use Recall(chapter={source_chapter}) to recall its original "
+                f"source blocks; the whole merged chapter's source is {source_chapters}."
             )
         if block.mode == "full":
             raise ValueError(
@@ -1153,7 +1172,7 @@ class BlockManager:
         artifact = self._pair_narrative_artifact(block)
         raise ValueError(
             f"{operation} cannot operate on block {block.idx} because it is part "
-            f"of chapter {artifact.chapter_number} pair narrative memory."
+            f"of {_narrative_label(artifact)} pair narrative memory."
         )
 
     def _get_block_by_idx(self, idx: int) -> IRSemanticBlock:
@@ -1359,28 +1378,30 @@ class BlockManager:
                 ),
             )
 
-        atomic_group_by_idx: dict[int, tuple[int, int]] = {}
+        atomic_group_by_idx: dict[int, tuple[int, ...]] = {}
         transition_indices = set(prepared)
         for narrative in plan.frontier.narratives:
-            pair = narrative.block_indices
-            pair_transitions = transition_indices.intersection(pair)
-            if not pair_transitions:
+            group = narrative.block_indices
+            group_transitions = transition_indices.intersection(group)
+            if not group_transitions:
                 # The plan does not touch this chapter. A standing active
                 # narrative (or any standing state) is the mind's own
                 # business — atomicity governs transitions, not the world.
                 continue
             moves_narrative = narrative.active or any(
-                prepared[idx][0].to_mode == "pair_narrative" for idx in pair_transitions
+                prepared[idx][0].to_mode == "pair_narrative"
+                for idx in group_transitions
             )
             if not moves_narrative:
                 continue
-            if pair_transitions != set(pair):
+            if group_transitions != set(group):
+                children = "child" if len(group) == 2 else "children"
                 raise ValueError(
                     f"Chapter {narrative.chapter_number} must transition parent and "
-                    "child together."
+                    f"{children} together."
                 )
-            atomic_group_by_idx[pair[0]] = pair
-            atomic_group_by_idx[pair[1]] = pair
+            for idx in group:
+                atomic_group_by_idx[idx] = group
 
         landed: list[FrontierTransition] = []
         applied_indices: set[int] = set()
@@ -1758,6 +1779,21 @@ class BlockManager:
                 outcome,
                 path,
             )
+
+
+def _narrative_label(
+    artifact: IRSemanticBlockPairNarrative | IRSemanticBlockPairNarrativeChild,
+) -> str:
+    """How a narrative names itself to the mind: level-1 chapters stay plain."""
+
+    if artifact.level == 1:
+        return f"chapter {artifact.chapter_number}"
+    first = artifact.pair[0]
+    last = first + pair_narrative_group_size(artifact.level) - 1
+    return (
+        f"level-{artifact.level} chapter {artifact.chapter_number} "
+        f"(blocks {first}-{last})"
+    )
 
 
 def _identity_context_projector(blocks: Sequence[IRBlock]) -> list[IRBlock]:

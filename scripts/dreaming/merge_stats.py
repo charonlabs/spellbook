@@ -112,7 +112,28 @@ class MarkdownPinRange:
 
 
 @dataclass(frozen=True)
+class ChapterLine:
+    """One standing level-1 chapter feeding a level-2 merge."""
+
+    chapter: int
+    title: str
+    narrative_id: str
+    block_indices: tuple[int, ...]
+    tokens: int
+    exact: bool
+
+
+@dataclass(frozen=True)
 class MergeStatsReport:
+    """Budget and source facts for one merge.
+
+    Level 1: ``full_count`` is the two blocks at full fidelity and
+    ``summary_count`` their two summary renderings (the ceiling). Level 2:
+    ``full_count`` is the two source chapters as applied memory and
+    ``summary_count`` is ``budget_ratio`` of it (the ceiling); the source
+    chapters are listed in ``source_chapters``.
+    """
+
     transcript_path: Path
     model: str
     block_lines: list[BlockLine]
@@ -120,6 +141,9 @@ class MergeStatsReport:
     summary_count: IRTokenRangeCount
     pins: list[PinCount] = field(default_factory=list)
     render_path: Path | None = None
+    level: int = 1
+    budget_ratio: float | None = None
+    source_chapters: list[ChapterLine] = field(default_factory=list)
 
 
 async def merge_stats(

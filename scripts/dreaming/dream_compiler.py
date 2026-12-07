@@ -19,9 +19,14 @@ from pydantic import BaseModel, Field
 from scripts.dreaming.dream_director import (
     DEFAULT_DREAM_REVIEW_DIR,
     DEFAULT_ENV_PATH,
+    DEFAULT_L2_REVIEW_DIR,
     Pair,
 )
-from scripts.dreaming.dream_merge import DEFAULT_DREAM_CHAPTER_DIR, _progress
+from scripts.dreaming.dream_merge import (
+    DEFAULT_DREAM_CHAPTER_DIR,
+    DEFAULT_L2_CHAPTER_DIR,
+    _progress,
+)
 from scripts.dreaming.merge_stats import (
     DEFAULT_TRANSCRIPT,
     _apply_tool_result_ttls,
@@ -36,6 +41,7 @@ from scripts.dreaming.merge_stats import (
 from spellbook.backends import infer_provider_for_model
 from spellbook.config import HomunculusConfig, SpellbookConfig
 from spellbook.custom import CustomSurface
+from spellbook.dreaming.levels import level2_source_chapters
 from spellbook.ir_types import (
     IRAssistantTextBlock,
     IRBlock,
@@ -198,9 +204,12 @@ class SourceContext:
         return cls(transcript_path=resolved, rehydrated=Rehydrator(resolved).run())
 
     def pins_for_pair(self, pair: Pair) -> tuple[SourcePin, ...]:
+        """Pins on every semantic block the chapter will render over (two
+        blocks at level 1, four at level 2)."""
+
         manager = _build_block_manager(self.rehydrated)
         pins: list[SourcePin] = []
-        for block_idx in (pair.first, pair.second):
+        for block_idx in pair.block_indices:
             block = _block_by_idx(self.rehydrated.semantic_blocks, block_idx)
             for pin_range in _markdown_pin_ranges(manager, block):
                 pins.append(
@@ -219,9 +228,9 @@ class SourceContext:
         return tuple(pins)
 
     def semantic_blocks_for_pair(self, pair: Pair) -> tuple[IRSemanticBlock, ...]:
-        return (
-            _block_by_idx(self.rehydrated.semantic_blocks, pair.first),
-            _block_by_idx(self.rehydrated.semantic_blocks, pair.second),
+        return tuple(
+            _block_by_idx(self.rehydrated.semantic_blocks, block_idx)
+            for block_idx in pair.block_indices
         )
 
 
@@ -252,10 +261,7 @@ class CompiledChapter:
                 "title": self.title,
                 "source_path": str(self.chapter_path),
             },
-            "target": {
-                "pair": [self.pair.first, self.pair.second],
-                "semantic_block_indices": [self.pair.first, self.pair.second],
-            },
+            "target": _target_json(self.pair),
             "parse": {
                 "beat_count": len(self.beats),
                 "beats": [_beat_json(beat) for beat in self.beats],
@@ -328,6 +334,7 @@ class ChapterRunResult:
     token_count: int | None = None
     ceiling_tokens: int | None = None
     savings_tokens: int | None = None
+    source_tokens: int | None = None
     sanity_status: SanityStatus = "skipped"
     sanity_notes: str = ""
     error: CompileErrorDetail | None = None
@@ -346,6 +353,7 @@ class CompileOptions:
     skip_sanity: bool = False
     show_progress: bool = True
     chapters: tuple[int, ...] | None = None
+    level: int = 1
 
 
 @dataclass(frozen=True)
@@ -560,11 +568,12 @@ async def compile_chapter(
     out_dir: Path | None,
     token_count_fn: TokenCountFn,
     sanity_runner: SanityRunner | None = None,
+    level: int = 1,
 ) -> CompiledChapter:
     chapter_path = chapter_path.expanduser().resolve()
     markdown = chapter_path.read_text(encoding="utf-8")
     chapter_number = _chapter_number_from_path(chapter_path)
-    pair = _pair_for_chapter(chapter_number)
+    pair = _pair_for_chapter(chapter_number, level=level)
     source_pins = source_context.pins_for_pair(pair)
     beats = parse_chapter_markdown(markdown)
     try:
@@ -712,6 +721,7 @@ async def _run_one_compile(
             out_dir=options.out_dir,
             token_count_fn=token_count_fn,
             sanity_runner=sanity_runner,
+            level=options.level,
         )
         sanity_notes = ""
         if compiled.sanity is not None:
@@ -721,6 +731,11 @@ async def _run_one_compile(
         ceiling_tokens = _review_ceiling_tokens(
             options.review_dir,
             compiled.chapter_number,
+        )
+        source_tokens = (
+            _review_int(options.review_dir, compiled.chapter_number, "source_tokens")
+            if options.level == 2
+            else None
         )
         return ChapterRunResult(
             chapter_path=chapter_path,
@@ -733,6 +748,7 @@ async def _run_one_compile(
             token_count=compiled.token_count,
             ceiling_tokens=ceiling_tokens,
             savings_tokens=_savings_tokens(ceiling_tokens, compiled.token_count),
+            source_tokens=source_tokens,
             sanity_status=compiled.sanity_status,
             sanity_notes=sanity_notes,
         )
@@ -848,7 +864,7 @@ def _sanity_user_message(compiled: CompiledChapter) -> str:
 
 Chapter: {compiled.title}
 Source path: {compiled.chapter_path}
-Block pair: {compiled.pair.first}-{compiled.pair.second}
+{_target_line(compiled.pair)}
 Compiled IR blocks: {len(compiled.ir_blocks)}
 Provider message count: {compiled.provider_message_count}
 Token count: {compiled.token_count}
@@ -1193,7 +1209,7 @@ def render_compiled_markdown(compiled: CompiledChapter) -> str:
         f"# Compiled {compiled.title}",
         "",
         f"- Source chapter: `{compiled.chapter_path}`",
-        f"- Block pair: `{compiled.pair.first}-{compiled.pair.second}`",
+        f"- {_target_line(compiled.pair, code=True)}",
         f"- Raw IR blocks: `{len(compiled.ir_blocks)}`",
         f"- Rendered IR blocks: `{len(compiled.rendered_ir_blocks)}`",
         f"- Provider messages: `{compiled.provider_message_count}`",
@@ -1238,6 +1254,13 @@ def _beat_json(beat: ChapterBeat) -> dict[str, Any]:
 
 
 def _opening_memory_text(chapter_number: int, pair: Pair) -> str:
+    if pair.level != 1:
+        span = pair.block_indices
+        return (
+            OPENING_MEMORY_TEXT.rstrip()
+            + f'\n<!-- dream_chapter="{chapter_number:02d}" dream_level="{pair.level}" '
+            f'block_span="{span[0]}-{span[-1]}" -->'
+        )
     return (
         OPENING_MEMORY_TEXT.rstrip()
         + f'\n<!-- dream_chapter="{chapter_number:02d}" block_pair="{pair.slug}" -->'
@@ -1256,11 +1279,43 @@ def _chapter_number_from_path(path: Path) -> int:
     return int(match.group(1))
 
 
-def _pair_for_chapter(chapter_number: int) -> Pair:
+def _pair_for_chapter(chapter_number: int, *, level: int = 1) -> Pair:
     if chapter_number < 1:
         raise ValueError(f"Chapter number must be positive: {chapter_number}")
+    if level == 2:
+        first_chapter, second_chapter = level2_source_chapters(chapter_number)
+        return Pair(first=first_chapter, second=second_chapter, level=2)
+    if level != 1:
+        raise ValueError(f"Unsupported chapter level {level}; use 1 or 2.")
     first = (chapter_number - 1) * 2
     return Pair(first=first, second=first + 1)
+
+
+def _target_json(pair: Pair) -> dict[str, Any]:
+    if pair.level == 1:
+        return {
+            "pair": [pair.first, pair.second],
+            "semantic_block_indices": [pair.first, pair.second],
+        }
+    span = list(pair.block_indices)
+    return {
+        "level": pair.level,
+        # The parent artifact's pair: (first, last) of the whole group.
+        "pair": [span[0], span[-1]],
+        "semantic_block_indices": span,
+        "source_chapters": [pair.first, pair.second],
+    }
+
+
+def _target_line(pair: Pair, *, code: bool = False) -> str:
+    tick = "`" if code else ""
+    if pair.level == 1:
+        return f"Block pair: {tick}{pair.first}-{pair.second}{tick}"
+    span = pair.block_indices
+    return (
+        f"Block span: {tick}{span[0]}-{span[-1]}{tick} (level-{pair.level} merge of "
+        f"chapters {pair.first:02d}+{pair.second:02d})"
+    )
 
 
 def _chapter_title(markdown: str, *, fallback: str) -> str:
@@ -1322,6 +1377,22 @@ def _chapter_paths(chapter_dir: Path, chapters: tuple[int, ...] | None) -> list[
         return paths
     wanted = set(chapters)
     return [path for path in paths if _chapter_number_from_path(path) in wanted]
+
+
+def _review_int(review_dir: Path, chapter_number: int, key: str) -> int | None:
+    review_path = (
+        review_dir.expanduser().resolve() / f"review-{chapter_number:02d}.json"
+    )
+    if not review_path.exists():
+        return None
+    try:
+        data = json.loads(review_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+    try:
+        return int(data.get(key))
+    except (TypeError, ValueError):
+        return None
 
 
 def _review_ceiling_tokens(review_dir: Path, chapter_number: int) -> int | None:
@@ -1398,10 +1469,23 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Compile dream chapter markdown into Spellbook IR memory blocks.",
     )
     parser.add_argument(
+        "--level",
+        type=int,
+        choices=(1, 2),
+        default=1,
+        help=(
+            "Tree ring being compiled. Level 2 chapters target a four-block span "
+            "and default to the level-2 chapter and review directories."
+        ),
+    )
+    parser.add_argument(
         "--chapter-dir",
         type=Path,
-        default=DEFAULT_DREAM_CHAPTER_DIR,
-        help=f"Dream chapter directory. Defaults to {DEFAULT_DREAM_CHAPTER_DIR}.",
+        default=None,
+        help=(
+            f"Dream chapter directory. Defaults to {DEFAULT_DREAM_CHAPTER_DIR} "
+            f"(level 2: {DEFAULT_L2_CHAPTER_DIR})."
+        ),
     )
     parser.add_argument(
         "--transcript",
@@ -1412,10 +1496,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--review-dir",
         type=Path,
-        default=DEFAULT_DREAM_REVIEW_DIR,
+        default=None,
         help=(
             "Director review directory for original summary ceilings. "
-            f"Defaults to {DEFAULT_DREAM_REVIEW_DIR}."
+            f"Defaults to {DEFAULT_DREAM_REVIEW_DIR} (level 2: {DEFAULT_L2_REVIEW_DIR})."
         ),
     )
     parser.add_argument(
@@ -1472,10 +1556,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _options_from_args(args: argparse.Namespace) -> CompileOptions:
+    level = int(getattr(args, "level", 1))
+    default_chapter_dir = (
+        DEFAULT_L2_CHAPTER_DIR if level == 2 else DEFAULT_DREAM_CHAPTER_DIR
+    )
+    default_review_dir = (
+        DEFAULT_L2_REVIEW_DIR if level == 2 else DEFAULT_DREAM_REVIEW_DIR
+    )
     return CompileOptions(
-        chapter_dir=args.chapter_dir,
+        chapter_dir=args.chapter_dir or default_chapter_dir,
         transcript_path=args.transcript,
-        review_dir=args.review_dir,
+        review_dir=args.review_dir or default_review_dir,
+        level=level,
         out_dir=args.out_dir,
         work_dir=args.work_dir or _default_work_dir(),
         model=args.model,
@@ -1531,6 +1623,8 @@ def _print_run_summary(report: CompileRunReport) -> None:
         )
 
     _print_total_savings(report.results)
+    if report.options.level == 2:
+        _print_level2_relief(report.results)
 
     failures = [result for result in report.results if result.error is not None]
     if failures:
@@ -1575,6 +1669,40 @@ def _print_total_savings(results: tuple[ChapterRunResult, ...]) -> None:
         "Totals: "
         f"{compiled_total:,} compiled / {ceiling_total:,} original ceiling "
         f"({_format_savings(savings_total)} tokens)"
+    )
+
+
+def _print_level2_relief(results: tuple[ChapterRunResult, ...]) -> None:
+    """What each merge will actually free once its pins re-expand.
+
+    The budget ceiling measures the raw chapter (pin markers cost nothing);
+    the compiled count is what the mind will carry. A merge that does not
+    come in under its two source chapters frees nothing and must not apply.
+    """
+
+    measured = [
+        result
+        for result in results
+        if result.token_count is not None and result.source_tokens is not None
+    ]
+    if not measured:
+        return
+    print("")
+    print("Level-2 relief (source chapters -> compiled merge):")
+    for result in measured:
+        source = result.source_tokens or 0
+        compiled = result.token_count or 0
+        flag = "" if compiled < source else "  <- NO RELIEF: apply will refuse"
+        chapter_id = f"chapter_{_safe_chapter_number(result.chapter_path):02d}"
+        print(
+            f"- {chapter_id}: {source:,} -> {compiled:,} "
+            f"({_format_savings(source - compiled)}){flag}"
+        )
+    source_total = sum(result.source_tokens or 0 for result in measured)
+    compiled_total = sum(result.token_count or 0 for result in measured)
+    print(
+        f"Total: {source_total:,} -> {compiled_total:,} "
+        f"({_format_savings(source_total - compiled_total)} tokens)"
     )
 
 

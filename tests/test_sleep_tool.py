@@ -822,3 +822,100 @@ async def test_sleep_still_refuses_half_pair_transition(
     lopsided = dataclasses.replace(full_plan, transitions=tuple(half))
     with pytest.raises(ValueError, match="parent and child together"):
         homunculus.apply_sleep_frontier(lopsided)
+
+
+def _add_level2_group(blocks: list[IRSemanticBlock], first: int = 0) -> None:
+    """Supersede two standing level-1 chapters with one level-2 merge, the way
+    the dream applier does: newer artifacts on all four blocks, no modes."""
+
+    chapter = first // 4 + 1
+    narrative_id = f"dream_merge_l2_{chapter:02d}_blocks_{first}_{first + 3}"
+    parent = IRSemanticBlockPairNarrative(
+        narrative_id=narrative_id,
+        pair=(first, first + 3),
+        chapter_number=chapter,
+        level=2,
+        title=f"Level-2 chapter {chapter}",
+        blocks=[IRUserTextBlock(text="Merged memory.", origin="memory")],
+        toks=_count(40),
+    )
+    blocks[first] = blocks[first].model_copy(
+        update={"artifacts": [*blocks[first].artifacts, parent]}
+    )
+    for member in range(first + 1, first + 4):
+        child = IRSemanticBlockPairNarrativeChild(
+            narrative_id=narrative_id,
+            parent_block_idx=first,
+            parent_block_id=blocks[first].id,
+            pair=(first, member),
+            chapter_number=chapter,
+            level=2,
+        )
+        blocks[member] = blocks[member].model_copy(
+            update={"artifacts": [*blocks[member].artifacts, child]}
+        )
+
+
+@pytest.mark.anyio
+async def test_sleep_ignores_standing_level2_groups_not_in_plan(
+    tmp_path: Path,
+) -> None:
+    """A standing level-2 merge (four blocks, already pair_narrative) is the
+    mind's own memory: Sleep neither trips atomicity on it nor moves it, and
+    prices the group from each block's latest artifact - never from the
+    superseded level-1 chapter still beneath block 2."""
+    semantic_blocks = [_block(idx) for idx in range(12)]
+    _add_pair(semantic_blocks, 0)
+    _add_pair(semantic_blocks, 2)
+    _add_level2_group(semantic_blocks, 0)
+    for idx in range(4):
+        semantic_blocks[idx] = semantic_blocks[idx].model_copy(
+            update={"mode": "pair_narrative"}
+        )
+    world = await _build_world(tmp_path, semantic_blocks)
+
+    narrative_tokens = await world.homunculus._rendered_narrative_tokens()  # noqa: SLF001
+    assert {
+        block_id: count.tokens if count else None
+        for block_id, count in narrative_tokens.items()
+        if block_id in {"block_0", "block_1", "block_2", "block_3"}
+    } == {"block_0": 40, "block_1": 0, "block_2": 0, "block_3": 0}
+
+    result = await exec_sleep(world.meta, SleepInput())
+
+    text = _result_text(result)
+    assert "Sleep failed" not in text
+    awareness = world.homunculus.build_awareness().semantic_blocks
+    assert [block.mode for block in awareness[:4]] == ["pair_narrative"] * 4
+    assert any(block.mode == "summary" for block in awareness[4:8])
+    assert world.runtime.events == [("enter", None), ("exit", "completed")]
+
+
+@pytest.mark.anyio
+async def test_sleep_refuses_partial_level2_group_transition(tmp_path: Path) -> None:
+    semantic_blocks = [_block(idx) for idx in range(12)]
+    _add_pair(semantic_blocks, 0)
+    _add_pair(semantic_blocks, 2)
+    _add_level2_group(semantic_blocks, 0)
+    for idx in range(4):
+        semantic_blocks[idx] = semantic_blocks[idx].model_copy(
+            update={"mode": "pair_narrative"}
+        )
+    world = await _build_world(tmp_path, semantic_blocks)
+    import dataclasses
+
+    full_plan = await world.homunculus.plan_sleep_frontier()
+    template = full_plan.transitions[0]
+    half = tuple(
+        dataclasses.replace(
+            template,
+            block_id=f"block_{idx}",
+            block_idx=idx,
+            from_mode="pair_narrative",
+            to_mode="summary",
+        )
+        for idx in (1, 2)
+    )
+    lopsided = dataclasses.replace(full_plan, transitions=half)
+    with pytest.raises(ValueError, match="parent and children together"):
+        world.homunculus.apply_sleep_frontier(lopsided)

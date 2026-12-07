@@ -611,7 +611,37 @@ def _zero_token_count() -> IRTokenRangeCount:
     return IRTokenRangeCount(tokens=0, method="empty", exact=True)
 
 
+# The memory tree's rings. A level-1 narrative (a dream chapter) covers two
+# adjacent semantic blocks; a level-2 narrative merges two adjacent level-1
+# chapters and covers four. Every level's group starts at a block index that is
+# a multiple of its size, so groups nest exactly and never straddle.
+PAIR_NARRATIVE_LEVELS: tuple[int, ...] = (1, 2)
+
+
+def pair_narrative_group_size(level: int) -> int:
+    """Number of consecutive semantic blocks one narrative of ``level`` covers."""
+
+    if level not in PAIR_NARRATIVE_LEVELS:
+        raise ValueError(
+            f"Unsupported pair narrative level {level}; supported levels are "
+            f"{', '.join(str(lvl) for lvl in PAIR_NARRATIVE_LEVELS)}."
+        )
+    return 2**level
+
+
+def _is_level_one(level: int) -> bool:
+    return level == 1
+
+
 class IRSemanticBlockPairNarrative(BaseModel, frozen=True):
+    """The rendered narrative for a group of consecutive semantic blocks.
+
+    ``pair`` is ``(first_block_idx, last_block_idx)`` of the group: at level 1
+    that is the adjacent pair itself; at level 2 it spans all four blocks.
+    ``level`` is omitted from serialization when it is 1, so level-1 records
+    stay byte-identical to the records written before levels existed.
+    """
+
     model_config = ConfigDict(extra="forbid")
     id: str = Field(default_factory=lambda: f"pair_narrative_{uuid4().hex}")
     type: Literal["pair_narrative"] = "pair_narrative"
@@ -621,6 +651,7 @@ class IRSemanticBlockPairNarrative(BaseModel, frozen=True):
     narrative_id: str
     pair: tuple[int, int]
     chapter_number: int
+    level: int = Field(default=1, exclude_if=_is_level_one)
     title: str
     blocks: list[IRBlock]
     toks: IRTokenRangeCount | None
@@ -629,10 +660,25 @@ class IRSemanticBlockPairNarrative(BaseModel, frozen=True):
 
     @model_validator(mode="after")
     def _validate(self) -> Self:
-        _validate_pair_narrative_pair(self.pair, self.chapter_number)
+        _validate_pair_narrative_pair(self.pair, self.chapter_number, self.level)
+        if self.level != 1:
+            first, last = self.pair
+            size = pair_narrative_group_size(self.level)
+            if last != first + size - 1:
+                raise ValueError(
+                    f"Level-{self.level} pair narrative parent pair {self.pair} must "
+                    f"span its whole {size}-block group."
+                )
         if not self.blocks:
             raise ValueError("Pair narrative parent artifact must contain blocks.")
         return self
+
+    @property
+    def block_indices(self) -> tuple[int, ...]:
+        """Every semantic block index this narrative renders over."""
+
+        first, last = self.pair
+        return tuple(range(first, last + 1))
 
 
 class IRSemanticBlockPairNarrativeChild(BaseModel, frozen=True):
@@ -645,13 +691,15 @@ class IRSemanticBlockPairNarrativeChild(BaseModel, frozen=True):
     narrative_id: str
     parent_block_idx: int
     parent_block_id: str
+    # ``(parent_block_idx, this_block_idx)``: which group member this child is.
     pair: tuple[int, int]
     chapter_number: int
+    level: int = Field(default=1, exclude_if=_is_level_one)
     toks: IRTokenRangeCount = Field(default_factory=_zero_token_count)
 
     @model_validator(mode="after")
     def _validate(self) -> Self:
-        _validate_pair_narrative_pair(self.pair, self.chapter_number)
+        _validate_pair_narrative_pair(self.pair, self.chapter_number, self.level)
         if self.parent_block_idx != self.pair[0]:
             raise ValueError("Pair narrative child must reference the pair parent.")
         if self.toks.tokens != 0:
@@ -659,16 +707,41 @@ class IRSemanticBlockPairNarrativeChild(BaseModel, frozen=True):
         return self
 
 
-def _validate_pair_narrative_pair(pair: tuple[int, int], chapter_number: int) -> None:
+def _validate_pair_narrative_pair(
+    pair: tuple[int, int], chapter_number: int, level: int = 1
+) -> None:
+    if level == 1:
+        first, second = pair
+        if second != first + 1:
+            raise ValueError("Pair narrative artifacts must reference adjacent blocks.")
+        if first % 2 != 0:
+            raise ValueError(
+                "Pair narrative parent block must be the even block index."
+            )
+        expected_chapter = first // 2 + 1
+        if chapter_number != expected_chapter:
+            raise ValueError(
+                f"Pair narrative chapter {chapter_number} does not match block pair {pair}."
+            )
+        return
+
+    size = pair_narrative_group_size(level)
     first, second = pair
-    if second != first + 1:
-        raise ValueError("Pair narrative artifacts must reference adjacent blocks.")
-    if first % 2 != 0:
-        raise ValueError("Pair narrative parent block must be the even block index.")
-    expected_chapter = first // 2 + 1
+    if first < 0 or first % size != 0:
+        raise ValueError(
+            f"Level-{level} pair narrative group must start at a block index "
+            f"divisible by {size}; got {first}."
+        )
+    if not first < second < first + size:
+        raise ValueError(
+            f"Level-{level} pair narrative pair {pair} must reference a later block "
+            f"inside its {size}-block group {first}-{first + size - 1}."
+        )
+    expected_chapter = first // size + 1
     if chapter_number != expected_chapter:
         raise ValueError(
-            f"Pair narrative chapter {chapter_number} does not match block pair {pair}."
+            f"Level-{level} pair narrative chapter {chapter_number} does not match "
+            f"block group starting at {first}."
         )
 
 

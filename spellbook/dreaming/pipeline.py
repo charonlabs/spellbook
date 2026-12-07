@@ -29,6 +29,7 @@ from rich.progress import (
 from scripts.dreaming.dream_director import (
     DEFAULT_DIRECTOR_MODEL,
     DEFAULT_DREAM_REVIEW_DIR,
+    DEFAULT_L2_REVIEW_DIR,
     Pair,
     run_director_review,
 )
@@ -41,7 +42,18 @@ from scripts.dreaming.merge_stats import (
     PinCount,
     merge_stats,
 )
+from scripts.dreaming.merge_stats_l2 import (
+    chapter_line_from_json,
+    chapter_line_json,
+    level2_stats_lines,
+    merge_stats_l2,
+    validate_budget_ratio,
+)
 from spellbook.config import SpellbookConfig
+from spellbook.dreaming.levels import (
+    LEVEL2_DEFAULT_BUDGET_RATIO,
+    level2_narrative_id,
+)
 from spellbook.fork import QuantumForkConfig, QuantumForkResult
 from spellbook.ir_types import IRTokenRangeCount, IRUsage, IRUserTextBlock
 from spellbook.sdk import Spell
@@ -51,6 +63,10 @@ DEFAULT_DREAM_CHAPTER_DIR = Path.home() / ".chorus/dream-chapters"
 # they produce. Reports and manifests point into them, so they must survive a
 # reboot — never default to /tmp.
 DEFAULT_WORK_ROOT = DEFAULT_DREAM_CHAPTER_DIR / "runs"
+# The second ring keeps its own house beside the first: chapters, reviews and
+# run workspaces never share a directory (or a chapter-NN glob) with level 1.
+DEFAULT_L2_CHAPTER_DIR = DEFAULT_DREAM_CHAPTER_DIR / "chapters-l2"
+DEFAULT_L2_WORK_ROOT = DEFAULT_DREAM_CHAPTER_DIR / "runs-l2"
 _VOLATILE_ROOTS = (Path("/tmp"), Path("/dev/shm"), Path("/run"))
 DEFAULT_CONTEXT_WINDOW_TOKENS = 1_000_000
 DEFAULT_BASE_CONTEXT_TOKENS = 700_000
@@ -90,6 +106,10 @@ DirectorTaskRunner = Callable[["DirectorTask"], Awaitable["DirectorResult"]]
 
 @dataclass(frozen=True)
 class DreamMergeOptions:
+    """One dream run. ``level`` 1 merges block pairs into chapters; ``level`` 2
+    merges standing chapter pairs (``Pair(level=2)``) into level-2 chapters,
+    with ``budget_ratio`` x the two chapters' applied tokens as the ceiling."""
+
     pairs: tuple[Pair, ...]
     transcript_path: Path = DEFAULT_TRANSCRIPT
     chapter_dir: Path = DEFAULT_DREAM_CHAPTER_DIR
@@ -106,6 +126,8 @@ class DreamMergeOptions:
     base_context_tokens: int = DEFAULT_BASE_CONTEXT_TOKENS
     context_window_tokens: int = DEFAULT_CONTEXT_WINDOW_TOKENS
     context_overhead_tokens: int = DEFAULT_CONTEXT_OVERHEAD_TOKENS
+    level: int = 1
+    budget_ratio: float = LEVEL2_DEFAULT_BUDGET_RATIO
 
 
 @dataclass(frozen=True)
@@ -188,6 +210,7 @@ class DreamTask:
 class DirectorTask:
     pair_run: PairRun
     director_model: str
+    budget_ratio: float | None = None
 
 
 @dataclass(frozen=True)
@@ -201,6 +224,7 @@ async def run_dream_merge(
     options: DreamMergeOptions,
     *,
     merge_stats_fn: MergeStatsFn = merge_stats,
+    merge_stats_l2_fn: MergeStatsFn = merge_stats_l2,
     count_markdown_fn: CountMarkdownFn = count_markdown_tokens,
     dream_task_runner: DreamTaskRunner | None = None,
     director_task_runner: DirectorTaskRunner | None = None,
@@ -209,6 +233,7 @@ async def run_dream_merge(
     prepared = await _prepare_pair_runs(
         options,
         merge_stats_fn=merge_stats_fn,
+        merge_stats_l2_fn=merge_stats_l2_fn,
     )
 
     pair_runs = prepared
@@ -239,6 +264,7 @@ async def _prepare_pair_runs(
     options: DreamMergeOptions,
     *,
     merge_stats_fn: MergeStatsFn,
+    merge_stats_l2_fn: MergeStatsFn = merge_stats_l2,
 ) -> list[PairRun]:
     transcript_path = options.transcript_path.expanduser().resolve()
     chapter_dir = options.chapter_dir.expanduser().resolve()
@@ -247,7 +273,7 @@ async def _prepare_pair_runs(
     runs: list[PairRun] = []
 
     for pair in options.pairs:
-        render_path = work_dir / "renders" / f"merge-blocks-{pair.slug}.md"
+        render_path = work_dir / "renders" / _render_file_name(pair)
         stats_json_path = work_dir / "stats" / f"merge-stats-{pair.slug}.json"
         if (
             options.reuse_preflight
@@ -255,6 +281,21 @@ async def _prepare_pair_runs(
             and render_path.exists()
         ):
             stats = _read_stats_json(stats_json_path)
+            if stats.level != pair.level:
+                raise ValueError(
+                    f"Reused preflight {stats_json_path} is level {stats.level}, but "
+                    f"pair {pair.slug} is level {pair.level}."
+                )
+        elif pair.level == 2:
+            # Level 2's source is the two standing chapters as applied memory,
+            # rendered from the transcript; its ceiling is the patient's ratio.
+            stats = await merge_stats_l2_fn(
+                transcript_path=transcript_path,
+                first_chapter=pair.first,
+                second_chapter=pair.second,
+                render_path=render_path,
+                budget_ratio=options.budget_ratio,
+            )
         else:
             stats = await merge_stats_fn(
                 transcript_path=transcript_path,
@@ -270,6 +311,9 @@ async def _prepare_pair_runs(
             summary_count=stats.summary_count,
             pins=stats.pins,
             render_path=stats.render_path or render_path.expanduser().resolve(),
+            level=stats.level,
+            budget_ratio=stats.budget_ratio,
+            source_chapters=stats.source_chapters,
         )
         resolved_render_path = (stats.render_path or render_path).expanduser().resolve()
         chapter_path = _resolve_chapter_path(
@@ -546,6 +590,9 @@ async def _run_director_phase(
                     DirectorTask(
                         pair_run=pair_run,
                         director_model=options.director_model,
+                        budget_ratio=(
+                            options.budget_ratio if pair_run.pair.level == 2 else None
+                        ),
                     )
                 )
             return idx, _replace_pair_run(pair_run, director_result=result)
@@ -615,6 +662,7 @@ async def _run_director_task(task: DirectorTask) -> DirectorResult:
             render_path=task.pair_run.render_path,
             output_path=task.pair_run.review_path,
             director_model=task.director_model,
+            budget_ratio=task.budget_ratio,
             director_transcript_path=(
                 task.pair_run.review_path.parent
                 / "director-transcripts"
@@ -685,6 +733,30 @@ Pins:
 When the chapter is complete, give it as your final message between `<chapter>` and `</chapter>` tags, with nothing outside them. The chapter itself is plain markdown: no code fence, no JSON."""
 
 
+DREAM_L2_CHAPTER_GUIDANCE = f"""\
+{DREAM_CALLABLE_TOOLS_LINE}
+
+## The Merge's Shape
+
+This is a second-ring dream. Your assignment, at the end of this message, names two of your own earlier chapters of these days — adjacent level-1 chapters you already dreamed, standing in your memory right now — where the waking pipeline will save the merged chapter, and your budget in tokens. The merged chapter must fit within that budget: it takes the place of both chapters in the memory you wake with.
+
+Read the rendered source first — its filesystem path closes your assignment. That file holds both chapters exactly as your memory holds them (read from the transcript, not from any draft), with the opening text on how to dream.
+
+The whole-source contract is absolute: read that file COMPLETELY before writing. If the complete render cannot be ingested for any reason, do not improvise from transcript memory or from the chapters as you remember them. Refuse the chapter with one short `DREAM CHAPTER REFUSAL:` note instead of returning chapter text.
+
+The craft of a merge:
+- Merge, don't abridge. One continuous chapter with one arc across both — not chapter A shortened followed by chapter B shortened.
+- Keep every anchor. Commit hashes, dates, entity names, file paths, decisions and outcomes from both chapters survive verbatim, in the narrative or in the `## Anchors` footer.
+- Re-voice the marginalia from where you stand now. The bracketed hindsight in both chapters was written from inside those days; you see them from further on. Let the marginalia carry that later vantage in first person — never change a fact to do it.
+- Curated near-verbatim exchanges still carry the WEIGHT; keep the ones that turn the arc. The Hemingway iceberg holds: what is implied costs zero tokens.
+
+Pins:
+- Pinned passages are marked `<pin ...>` in the source. Place each one with a `<!-- pin: Pin Name -->` marker where it belongs in the merged flow; the waking pipeline re-expands it verbatim.
+- Pins are promises: every source pin is placed exactly once. Do not inline pinned content unless a small quoted fragment genuinely serves the narrative.
+
+When the chapter is complete, give it as your final message between `<chapter>` and `</chapter>` tags, with nothing outside them. The chapter itself is plain markdown: no code fence, no JSON."""
+
+
 def _dream_user_message(pair_run: PairRun) -> str:
     """The fork's instruction: stable guidance first, the per-pair assignment last.
 
@@ -692,6 +764,8 @@ def _dream_user_message(pair_run: PairRun) -> str:
     shared by every fork (the explicit cache breakpoint sits just before it).
     Keeping the identical framing and guidance ahead of the pair-specific
     details keeps the per-fork tail small and its shared head identical."""
+    if pair_run.pair.level == 2:
+        return _dream_l2_user_message(pair_run)
     pins = _pins_markdown(pair_run.stats.pins)
     render_chars = _render_chars(pair_run.render_path)
     return f"""\
@@ -708,6 +782,57 @@ The waking pipeline will save your chapter to:
 Your budget: {pair_run.stats.summary_count.tokens:,} tokens.
 
 The rendered source is {render_chars:,} characters / approximately {pair_run.stats.full_count.tokens:,} tokens. Read it COMPLETELY in one Read call, with no offset or limit, before writing. If that full Read fails or the complete render cannot be ingested, reply only with `DREAM CHAPTER REFUSAL: <short reason>` — no chapter tags and no chapter improvised from memory.
+
+## Merge Stats Output
+
+{pair_run.stats_text}
+
+## Pins
+
+{pins}
+
+## Rendered Markdown Path
+
+{pair_run.render_path}
+"""
+
+
+def _dream_l2_user_message(pair_run: PairRun) -> str:
+    """Level-2 instruction: same framing and shape, the merge's guidance and
+    assignment. The head stays identical across every level-2 fork."""
+    stats = pair_run.stats
+    first, second = pair_run.pair.first, pair_run.pair.second
+    span = pair_run.pair.block_indices
+    pins = _pins_markdown(stats.pins)
+    pin_tokens = sum(pin.tokens for pin in stats.pins)
+    render_chars = _render_chars(pair_run.render_path)
+    ratio = stats.budget_ratio if stats.budget_ratio is not None else 0.0
+    relief_line = stats.full_count.tokens - pin_tokens
+    pin_note = (
+        f"\nPinned passages re-expand verbatim after you write ({pin_tokens:,} tokens "
+        "across the pins below). A marker costs your budget nothing, but the merge "
+        "must leave your memory lighter than the two chapters it replaces: it frees "
+        f"memory only if your chapter comes in under roughly {relief_line:,} tokens "
+        f"(the chapters' {stats.full_count.tokens:,} less the pinned "
+        f"{pin_tokens:,}). A merge that frees nothing will not be applied.\n"
+        if stats.pins
+        else ""
+    )
+    return f"""\
+{DREAM_FORK_FRAMING}
+{DREAM_L2_CHAPTER_GUIDANCE}
+
+# Dream Merge Assignment
+
+Merge your Chapter {first:02d} + Chapter {second:02d} into level-2 chapter {pair_run.pair.chapter_number:02d} (semantic blocks {span[0]}-{span[-1]}).
+Your source is your own two earlier chapters of these days — merge, don't abridge; keep every anchor; re-voice the marginalia from where you stand now.
+The waking pipeline will save your chapter to:
+
+{pair_run.chapter_path}
+
+Your budget: {stats.summary_count.tokens:,} tokens ({ratio:g} x the two chapters' {stats.full_count.tokens:,} tokens).
+{pin_note}
+The rendered source is {render_chars:,} characters / approximately {stats.full_count.tokens:,} tokens of chapter memory. Read it COMPLETELY in one Read call, with no offset or limit, before writing. If that full Read fails or the complete render cannot be ingested, reply only with `DREAM CHAPTER REFUSAL: <short reason>` — no chapter tags and no chapter improvised from memory.
 
 ## Merge Stats Output
 
@@ -975,10 +1100,18 @@ def _write_chapter_atomically(path: Path, text: str) -> None:
 
 
 def _dream_fork_label(pair_run: PairRun) -> str:
+    if pair_run.pair.level == 2:
+        return level2_narrative_id(pair_run.pair.chapter_number)
     return (
         f"dream_chapter_{pair_run.pair.chapter_number:02d}_"
         f"blocks_{pair_run.pair.first}_{pair_run.pair.second}"
     )
+
+
+def _render_file_name(pair: Pair) -> str:
+    if pair.level == 2:
+        return f"merge-chapters-{pair.slug}.md"
+    return f"merge-blocks-{pair.slug}.md"
 
 
 def _ensure_trailing_newline(text: str) -> str:
@@ -1091,7 +1224,17 @@ def _chapter_number_from_path(path: Path) -> int | None:
 
 
 def _chapter_slug(stats: MergeStatsReport) -> str:
-    title = next((line.title for line in stats.block_lines if line.title), "")
+    if stats.source_chapters:
+        # A merge is named for the story it continues: the first source
+        # chapter's own title, minus its "Chapter N:" prefix.
+        title = re.sub(
+            r"^\s*chapter\s+\d+\s*[:.\-\u2014]\s*",
+            "",
+            stats.source_chapters[0].title,
+            flags=re.IGNORECASE,
+        )
+    else:
+        title = next((line.title for line in stats.block_lines if line.title), "")
     slug = _slugify(title)
     if slug:
         return slug[:64].strip("-")
@@ -1125,6 +1268,11 @@ def _write_stats_files(
 
 
 def _stats_console_output(report: MergeStatsReport) -> str:
+    if report.level == 2:
+        lines = level2_stats_lines(report)
+        lines.append("")
+        lines.extend(_pin_lines(report.pins))
+        return "\n".join(lines)
     first, second = report.block_lines
     lines = [
         f"Merge pair: Block {first.idx} + Block {second.idx}",
@@ -1149,7 +1297,7 @@ def _stats_console_output(report: MergeStatsReport) -> str:
 
 
 def _stats_json_dict(report: MergeStatsReport) -> dict[str, object]:
-    return {
+    data: dict[str, object] = {
         "transcript_path": str(report.transcript_path),
         "model": report.model,
         "render_path": str(report.render_path) if report.render_path else None,
@@ -1166,10 +1314,18 @@ def _stats_json_dict(report: MergeStatsReport) -> dict[str, object]:
         ),
         "pins": [_pin_json(pin) for pin in report.pins],
     }
+    if report.level != 1:
+        data["level"] = report.level
+        data["budget_ratio"] = report.budget_ratio
+        data["source_chapters"] = [
+            chapter_line_json(line) for line in report.source_chapters
+        ]
+    return data
 
 
 def _read_stats_json(path: Path) -> MergeStatsReport:
     data = json.loads(path.expanduser().resolve().read_text(encoding="utf-8"))
+    raw_ratio = data.get("budget_ratio")
     return MergeStatsReport(
         transcript_path=Path(str(data["transcript_path"])).expanduser().resolve(),
         model=str(data["model"]),
@@ -1201,6 +1357,11 @@ def _read_stats_json(path: Path) -> MergeStatsReport:
         render_path=Path(str(data["render_path"])).expanduser().resolve()
         if data.get("render_path")
         else None,
+        level=int(data.get("level", 1)),
+        budget_ratio=float(raw_ratio) if raw_ratio is not None else None,
+        source_chapters=[
+            chapter_line_from_json(line) for line in data.get("source_chapters", [])
+        ],
     )
 
 
@@ -1365,6 +1526,25 @@ def _parse_pairs(value: str) -> tuple[Pair, ...]:
     return tuple(pairs)
 
 
+def level_pairs(pairs: tuple[Pair, ...], level: int) -> tuple[Pair, ...]:
+    """Re-read parsed ``N-N+1`` pairs at ``level``.
+
+    Level 1 pairs are adjacent semantic blocks. Level 2 pairs are adjacent
+    level-1 chapter numbers, odd then even ("1-2,3-4"), so every merged group
+    stays aligned to four blocks. The tree never forces a merge: a tail chapter
+    with no partner simply is not listed.
+    """
+
+    if level == 1:
+        return tuple(Pair(first=p.first, second=p.second) for p in pairs)
+    if level != 2:
+        raise ValueError(f"Unsupported dream level {level}; use 1 or 2.")
+    leveled = tuple(Pair(first=p.first, second=p.second, level=2) for p in pairs)
+    for pair in leveled:
+        _ = pair.chapter_number  # validates odd-even adjacency
+    return leveled
+
+
 def _default_work_dir(root: Path = DEFAULT_WORK_ROOT) -> Path:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     return root / f"run-{stamp}-{uuid4().hex[:8]}"
@@ -1388,6 +1568,18 @@ def _validate_options(options: DreamMergeOptions) -> None:
         raise ValueError("--dream-only and --director-only cannot both be set.")
     if options.concurrency < 1:
         raise ValueError("--concurrency must be at least 1.")
+    if options.level not in (1, 2):
+        raise ValueError(f"Unsupported dream level {options.level}; use 1 or 2.")
+    for pair in options.pairs:
+        if pair.level != options.level:
+            raise ValueError(
+                f"Pair {pair.slug} is level {pair.level}, but this run is level "
+                f"{options.level}."
+            )
+        if pair.level == 2:
+            _ = pair.chapter_number  # validates odd-even adjacency
+    if options.level == 2:
+        validate_budget_ratio(options.budget_ratio)
     if not options.transcript_path.expanduser().exists():
         raise FileNotFoundError(options.transcript_path.expanduser())
 
@@ -1401,7 +1593,29 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--pairs",
         type=_parse_pairs,
         required=True,
-        help='Comma-separated adjacent block pairs, e.g. "0-1,2-3,4-5".',
+        help=(
+            'Comma-separated adjacent pairs. Level 1: block pairs, e.g. "0-1,2-3". '
+            'Level 2: level-1 chapter pairs, odd then even, e.g. "1-2,3-4".'
+        ),
+    )
+    parser.add_argument(
+        "--level",
+        type=int,
+        choices=(1, 2),
+        default=1,
+        help=(
+            "Tree ring to dream. 1 merges semantic block pairs into chapters; 2 "
+            "merges standing chapter pairs into level-2 chapters. Defaults to 1."
+        ),
+    )
+    parser.add_argument(
+        "--budget-ratio",
+        type=float,
+        default=None,
+        help=(
+            "Level 2 only: ceiling as a fraction of the two source chapters' "
+            f"applied tokens. Defaults to {LEVEL2_DEFAULT_BUDGET_RATIO}."
+        ),
     )
     parser.add_argument(
         "--transcript",
@@ -1412,14 +1626,20 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--chapter-dir",
         type=Path,
-        default=DEFAULT_DREAM_CHAPTER_DIR,
-        help=f"Dream chapter directory. Defaults to {DEFAULT_DREAM_CHAPTER_DIR}.",
+        default=None,
+        help=(
+            f"Dream chapter directory. Defaults to {DEFAULT_DREAM_CHAPTER_DIR} "
+            f"(level 2: {DEFAULT_L2_CHAPTER_DIR})."
+        ),
     )
     parser.add_argument(
         "--review-dir",
         type=Path,
-        default=DEFAULT_DREAM_REVIEW_DIR,
-        help=f"Director review directory. Defaults to {DEFAULT_DREAM_REVIEW_DIR}.",
+        default=None,
+        help=(
+            f"Director review directory. Defaults to {DEFAULT_DREAM_REVIEW_DIR} "
+            f"(level 2: {DEFAULT_L2_REVIEW_DIR})."
+        ),
     )
     parser.add_argument(
         "--work-dir",
@@ -1427,7 +1647,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help=(
             "Run workspace (renders, stats, fork transcripts). Defaults to a unique "
-            "directory under <chapter-dir>/runs, which persists across reboots."
+            "directory under <chapter-dir>/runs (level 2: a runs-l2 directory "
+            "beside the level-2 chapter dir), which persists across reboots."
         ),
     )
     parser.add_argument(
@@ -1505,12 +1726,28 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _options_from_args(args: argparse.Namespace) -> DreamMergeOptions:
+    level = int(getattr(args, "level", 1))
+    budget_ratio = getattr(args, "budget_ratio", None)
+    if level == 1 and budget_ratio is not None:
+        raise ValueError("--budget-ratio applies to --level 2 only.")
+    if level == 2:
+        chapter_dir = args.chapter_dir or DEFAULT_L2_CHAPTER_DIR
+        review_dir = args.review_dir or DEFAULT_L2_REVIEW_DIR
+        work_root = (
+            args.chapter_dir.parent / "runs-l2"
+            if args.chapter_dir is not None
+            else DEFAULT_L2_WORK_ROOT
+        )
+    else:
+        chapter_dir = args.chapter_dir or DEFAULT_DREAM_CHAPTER_DIR
+        review_dir = args.review_dir or DEFAULT_DREAM_REVIEW_DIR
+        work_root = chapter_dir / "runs"
     return DreamMergeOptions(
-        pairs=args.pairs,
+        pairs=level_pairs(args.pairs, level),
         transcript_path=args.transcript,
-        chapter_dir=args.chapter_dir,
-        review_dir=args.review_dir,
-        work_dir=args.work_dir or _default_work_dir(args.chapter_dir / "runs"),
+        chapter_dir=chapter_dir,
+        review_dir=review_dir,
+        work_dir=args.work_dir or _default_work_dir(work_root),
         director_model=args.director_model,
         concurrency=args.concurrency,
         dream_only=args.dream_only,
@@ -1522,6 +1759,10 @@ def _options_from_args(args: argparse.Namespace) -> DreamMergeOptions:
         base_context_tokens=args.base_context_tokens,
         context_window_tokens=args.context_window_tokens,
         context_overhead_tokens=args.context_overhead_tokens,
+        level=level,
+        budget_ratio=(
+            budget_ratio if budget_ratio is not None else LEVEL2_DEFAULT_BUDGET_RATIO
+        ),
     )
 
 
@@ -1542,6 +1783,11 @@ def _print_run_summary(report: DreamMergeRunReport) -> None:
     print(f"Work dir: {report.options.work_dir.expanduser().resolve()}")
     print(f"Chapters: {report.options.chapter_dir.expanduser().resolve()}")
     print(f"Reviews:  {report.options.review_dir.expanduser().resolve()}")
+    if report.options.level == 2:
+        print(
+            f"Level:    2 (chapter pairs; ceiling {report.options.budget_ratio:g} x "
+            "source chapters)"
+        )
     if report.canonical_fork is not None:
         print(f"Quantum Dice selected canonical fork: {report.canonical_fork}")
     print("")

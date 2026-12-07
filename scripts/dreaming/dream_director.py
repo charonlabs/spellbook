@@ -20,9 +20,15 @@ from scripts.dreaming.merge_stats import (
     MergeStatsReport,
     merge_stats,
 )
+from scripts.dreaming.merge_stats_l2 import SOURCE_CHAPTERS_MARKER, merge_stats_l2
 from spellbook.backends import infer_provider_for_model
 from spellbook.config import HomunculusConfig, SpellbookConfig
 from spellbook.custom import CustomSurface
+from spellbook.dreaming.levels import (
+    LEVEL2_DEFAULT_BUDGET_RATIO,
+    chapter_block_span,
+    level2_chapter_for_sources,
+)
 from spellbook.ir_types import IRSemanticBlockSummary, IRToolTextBlock
 from spellbook.rehydrator import RehydrationResult, Rehydrator
 from spellbook.sdk import Spell
@@ -31,6 +37,9 @@ from spellbook.tools.common import Tool, ToolExecutionResult, ToolMetadata
 DEFAULT_ENV_PATH = Path.home() / ".chorus/.env"
 DEFAULT_DIRECTOR_MODEL = "claude-opus-4-8"
 DEFAULT_DREAM_REVIEW_DIR = Path.home() / ".chorus/dream-reviews"
+# Level-2 reviews live with the rest of the second ring (chapters-l2/,
+# runs-l2/) so a review-NN.json can never be mistaken for a level-1 review.
+DEFAULT_L2_REVIEW_DIR = Path.home() / ".chorus/dream-chapters/reviews-l2"
 DEFAULT_DREAM_RENDER_DIR = Path("/tmp")
 PIN_MARKER_RE = re.compile(r"<!--\s*pin:\s*(.*?)\s*-->", re.IGNORECASE | re.DOTALL)
 PIN_TAG_RE = re.compile(r"<pin\b[^>]*>|</pin>", re.IGNORECASE)
@@ -73,6 +82,56 @@ Budget is a hard constraint. Use the provided exact mdtoks result and ceiling.
 
 Quality is advisory. Note whether the chapter works as narrative: coherence,
 voice consistency, useful marginalia, and well-chosen exchanges.
+"""
+
+DIRECTOR_L2_SYSTEM_PROMPT = """\
+You are the Director for a level-2 dream merge.
+
+A level-2 chapter merges two adjacent level-1 dream chapters - the mind's own
+earlier narrative memory of these days - into one denser chapter that takes
+both of their places. Your job is to evaluate the drafted merge against those
+two source chapters. (The level-1 chapters were already reviewed against the
+raw conversation; at this level the chapters are the source of truth.)
+The user message will contain:
+- the two level-1 chapters being merged, with their sizes
+- exact budget data
+- the rendered source chapters, exactly as they stand in memory
+- the drafted merged chapter, with any pin markers expanded for review
+
+Use the SubmitReview tool exactly once. Do not merely answer in prose.
+
+Rubric:
+
+Coverage is critical. This is a merge, not an abridgement. Every anchor in the
+source chapters - commit hashes, dates, entity names, file paths - and every
+load-bearing decision and outcome should survive in the merged chapter, in its
+narrative or its `## Anchors` footer, unless omitted for a clear reason. Report
+present items and missing items. Fewer curated exchanges is expected; an
+exchange that turned the arc vanishing is a coverage gap.
+
+Rendered source chapters may contain <pin>...</pin> sections. The merged
+chapter should place a matching <!-- pin: Name --> marker instead of restating
+that material. The user message expands matched markers by inserting the full
+source pin section at that point in the chapter. Treat expanded pin content as
+present for coverage. Pins are promises: flag every source pin with no marker,
+every unmatched marker, and placements that make the chapter incoherent.
+
+Marginalia is expected to be RE-VOICED. The bracketed first-person hindsight in
+the sources was written from inside those days; the merge re-voices it from a
+later vantage. Do not flag re-voiced marginalia because its wording or
+perspective differs from the sources. Do flag marginalia that changes a fact:
+who, what, when, which commit, which file.
+
+Accuracy is critical. Claims about what happened must be verifiable against the
+source chapters. Assume future-tense marginalia is true when it reaches beyond
+them; the author has context you do not. Flag only claims about these days that
+contradict the source chapters.
+
+Budget is a hard constraint. Use the provided exact mdtoks result and ceiling.
+
+Quality is advisory. Note whether the merge reads as one chapter with one arc
+(not two abridgements stapled together), voice consistency, the quality of the
+re-voiced marginalia, and well-chosen exchanges.
 """
 
 
@@ -162,16 +221,34 @@ class PinExpansionResult:
 
 @dataclass(frozen=True)
 class Pair:
+    """Two adjacent units of the level below, merged into one chapter.
+
+    Level 1 merges two semantic blocks: ``first``/``second`` are block indices.
+    Level 2 merges two standing level-1 chapters: ``first``/``second`` are
+    level-1 chapter numbers (odd then even), and the merge covers four blocks.
+    """
+
     first: int
     second: int
+    level: int = 1
 
     @property
     def chapter_number(self) -> int:
-        return (self.first // 2) + 1
+        if self.level == 1:
+            return (self.first // 2) + 1
+        return level2_chapter_for_sources(self.first, self.second)
 
     @property
     def slug(self) -> str:
         return f"{self.first}-{self.second}"
+
+    @property
+    def block_indices(self) -> tuple[int, ...]:
+        """Semantic blocks the merged chapter will render over."""
+
+        if self.level == 1:
+            return (self.first, self.second)
+        return chapter_block_span(self.chapter_number, self.level)
 
 
 @dataclass(frozen=True)
@@ -204,7 +281,7 @@ class DirectorReviewReport:
             chapter_markdown=self.request.chapter_markdown,
             source_blocks_markdown=self.request.source_blocks_markdown,
         )
-        return {
+        data: dict[str, object] = {
             "pair": [self.pair.first, self.pair.second],
             "chapter_number": self.pair.chapter_number,
             "chapter_path": str(self.request.chapter_path),
@@ -220,6 +297,13 @@ class DirectorReviewReport:
             "review": self.review.model_dump(mode="json"),
             "director_text": self.turn_text,
         }
+        if self.pair.level != 1:
+            # "pair" stays the two merged units (level-1 chapter numbers).
+            data["level"] = self.pair.level
+            data["semantic_block_indices"] = list(self.pair.block_indices)
+            data["source_tokens"] = self.request.stats.full_count.tokens
+            data["budget_ratio"] = self.request.stats.budget_ratio
+        return data
 
 
 async def run_director_review(
@@ -231,21 +315,24 @@ async def run_director_review(
     output_path: Path | None = None,
     director_model: str = DEFAULT_DIRECTOR_MODEL,
     director_transcript_path: Path | None = None,
+    budget_ratio: float | None = None,
 ) -> DirectorReviewReport:
     request = await prepare_director_request(
         pair=pair,
         chapter_path=chapter_path,
         transcript_path=transcript_path,
         render_path=render_path,
+        budget_ratio=budget_ratio,
     )
     holder = _ReviewHolder()
     custom_surface = CustomSurface(tools=[_submit_review_tool(holder)])
+    review_dir = _default_review_dir(pair.level)
     resolved_director_transcript_path = director_transcript_path or (
-        DEFAULT_DREAM_REVIEW_DIR
+        review_dir
         / "director-transcripts"
         / f"review-{pair.chapter_number:02d}-{uuid4().hex}.jsonl"
     )
-    config = _director_config(director_model)
+    config = _director_config(director_model, level=pair.level)
     spell = Spell(
         config=config,
         transcript_path=resolved_director_transcript_path,
@@ -258,10 +345,7 @@ async def run_director_review(
         )
 
     resolved_output_path = (
-        (
-            output_path
-            or DEFAULT_DREAM_REVIEW_DIR / f"review-{pair.chapter_number:02d}.json"
-        )
+        (output_path or review_dir / f"review-{pair.chapter_number:02d}.json")
         .expanduser()
         .resolve()
     )
@@ -284,10 +368,23 @@ async def prepare_director_request(
     chapter_path: Path,
     transcript_path: Path,
     render_path: Path | None,
+    budget_ratio: float | None = None,
 ) -> DirectorReviewRequest:
     chapter_path = chapter_path.expanduser().resolve()
     transcript_path = transcript_path.expanduser().resolve()
     resolved_render_path = _resolve_render_path(pair, render_path)
+    if pair.level == 2:
+        return await _prepare_level2_request(
+            pair=pair,
+            chapter_path=chapter_path,
+            transcript_path=transcript_path,
+            render_path=resolved_render_path,
+            budget_ratio=(
+                budget_ratio
+                if budget_ratio is not None
+                else LEVEL2_DEFAULT_BUDGET_RATIO
+            ),
+        )
     stats = await merge_stats(
         transcript_path=transcript_path,
         first_idx=pair.first,
@@ -313,14 +410,73 @@ async def prepare_director_request(
     )
 
 
-def _director_config(model: str) -> SpellbookConfig:
+async def _prepare_level2_request(
+    *,
+    pair: Pair,
+    chapter_path: Path,
+    transcript_path: Path,
+    render_path: Path,
+    budget_ratio: float,
+) -> DirectorReviewRequest:
+    """The same review flow, against the two level-1 chapters as source."""
+
+    stats = await merge_stats_l2(
+        transcript_path=transcript_path,
+        first_chapter=pair.first,
+        second_chapter=pair.second,
+        render_path=render_path,
+        budget_ratio=budget_ratio,
+    )
+    chapter_count = await count_markdown_tokens(chapter_path)
+    resolved_render = stats.render_path or render_path
+    return DirectorReviewRequest(
+        pair=pair,
+        transcript_path=transcript_path,
+        render_path=resolved_render.expanduser().resolve(),
+        chapter_path=chapter_path,
+        chapter_tokens=chapter_count.tokens,
+        chapter_chars=chapter_count.characters,
+        ceiling_tokens=stats.summary_count.tokens,
+        stats=stats,
+        summaries_markdown=_source_chapters_markdown(stats),
+        source_blocks_markdown=_source_blocks_from_render(
+            resolved_render, marker=SOURCE_CHAPTERS_MARKER
+        ),
+        chapter_markdown=chapter_path.read_text(encoding="utf-8"),
+    )
+
+
+def _source_chapters_markdown(stats: MergeStatsReport) -> str:
+    lines: list[str] = []
+    for chapter in stats.source_chapters:
+        lines.append(
+            f"- Chapter {chapter.chapter:02d}: {chapter.title} "
+            f"(blocks {chapter.block_indices[0]}-{chapter.block_indices[-1]}, "
+            f"narrative `{chapter.narrative_id}`, {chapter.tokens:,} tokens)"
+        )
+    if stats.pins:
+        lines.extend(["", "Source pins (each must be placed by a marker):"])
+        lines.extend(
+            f'- "{pin.title}" (block {pin.block_idx}, {pin.tokens:,} tokens)'
+            for pin in stats.pins
+        )
+    return "\n".join(lines)
+
+
+def _default_review_dir(level: int) -> Path:
+    return DEFAULT_L2_REVIEW_DIR if level == 2 else DEFAULT_DREAM_REVIEW_DIR
+
+
+def _director_config(model: str, *, level: int = 1) -> SpellbookConfig:
     return SpellbookConfig(
         provider=infer_provider_for_model(model),
         model=model,
         session_type="custom",
         cwd=Path.cwd(),
         max_output_tokens=16_000,
-        system_prompt=DIRECTOR_SYSTEM_PROMPT,
+        system_prompt=(
+            DIRECTOR_L2_SYSTEM_PROMPT if level == 2 else DIRECTOR_SYSTEM_PROMPT
+        ),
         hom_config=HomunculusConfig(detect_interval=10_000),
     )
 
@@ -344,6 +500,8 @@ def _submit_review_tool(holder: _ReviewHolder) -> Tool[DirectorReviewInput]:
 
 
 def _director_user_message(request: DirectorReviewRequest) -> str:
+    if request.pair.level == 2:
+        return _director_l2_user_message(request)
     budget_passed = request.chapter_tokens <= request.ceiling_tokens
     budget_status = "PASS" if budget_passed else "FAIL"
     pin_expansion = _expand_pin_markers(
@@ -391,6 +549,68 @@ Call SubmitReview exactly once with:
 - coverage_present: load-bearing summary facts present in the chapter
 - coverage_missing: load-bearing summary facts absent from the chapter
 - accuracy_flags: factual errors about THESE blocks only, or [] if clean
+- budget_token_count: {request.chapter_tokens}
+- budget_ceiling: {request.ceiling_tokens}
+- budget_passed: {str(budget_passed).lower()}
+- budget_notes
+- quality_notes
+- general_feedback
+"""
+
+
+def _director_l2_user_message(request: DirectorReviewRequest) -> str:
+    budget_passed = request.chapter_tokens <= request.ceiling_tokens
+    budget_status = "PASS" if budget_passed else "FAIL"
+    pin_expansion = _expand_pin_markers(
+        chapter_markdown=request.chapter_markdown,
+        source_blocks_markdown=request.source_blocks_markdown,
+    )
+    span = request.pair.block_indices
+    ratio = request.stats.budget_ratio
+    ratio_text = f"{ratio:g} x " if ratio is not None else ""
+    return f"""\
+Review this level-2 merge.
+
+## Metadata
+
+- Merged level-1 chapters: {request.pair.first:02d} + {request.pair.second:02d}
+- Level-2 chapter: {request.pair.chapter_number:02d} (semantic blocks {span[0]}-{span[-1]})
+- Chapter path: {request.chapter_path}
+- Render path: {request.render_path}
+- Exact chapter tokens from mdtoks: {request.chapter_tokens:,}
+- Source chapters as applied memory: {request.stats.full_count.tokens:,}
+- Token ceiling ({ratio_text}source chapters): {request.ceiling_tokens:,}
+- Budget status: {budget_status}
+
+## Source Chapters Being Merged
+
+{request.summaries_markdown}
+
+## Rendered Source Chapters
+
+The following is ground truth for these days as the mind's memory holds them.
+
+{request.source_blocks_markdown}
+
+## Pin Expansion Notes
+
+{_pin_expansion_notes_markdown(pin_expansion)}
+
+## Merged Chapter (Pins Expanded For Review)
+
+The following is the drafted merge with matched `<!-- pin: ... -->` markers
+followed by the full source `<pin>` section that will be inserted there. Use
+this assembled view for coverage and accuracy. The exact budget above still
+applies to the raw chapter file, not to inserted pin text.
+
+{pin_expansion.chapter_markdown}
+
+## Required Output
+
+Call SubmitReview exactly once with:
+- coverage_present: load-bearing anchors and facts from the source chapters present in the merge
+- coverage_missing: load-bearing anchors and facts from the source chapters absent from the merge
+- accuracy_flags: factual contradictions of THESE chapters only, or [] if clean
 - budget_token_count: {request.chapter_tokens}
 - budget_ceiling: {request.ceiling_tokens}
 - budget_passed: {str(budget_passed).lower()}
@@ -451,9 +671,10 @@ def _summaries_markdown(rehydrated: RehydrationResult, pair: Pair) -> str:
     return "\n".join(parts).rstrip()
 
 
-def _source_blocks_from_render(render_path: Path) -> str:
+def _source_blocks_from_render(
+    render_path: Path, *, marker: str = "# Source Blocks"
+) -> str:
     text = render_path.expanduser().resolve().read_text(encoding="utf-8")
-    marker = "# Source Blocks"
     marker_idx = text.find(marker)
     if marker_idx == -1:
         return text
@@ -620,7 +841,8 @@ def _pin_expansion_notes_markdown(pin_expansion: PinExpansionResult) -> str:
 def _resolve_render_path(pair: Pair, render_path: Path | None) -> Path:
     if render_path is not None:
         return render_path.expanduser().resolve()
-    return (DEFAULT_DREAM_RENDER_DIR / f"merge-blocks-{pair.slug}.md").resolve()
+    kind = "chapters" if pair.level == 2 else "blocks"
+    return (DEFAULT_DREAM_RENDER_DIR / f"merge-{kind}-{pair.slug}.md").resolve()
 
 
 def _write_report(report: DirectorReviewReport) -> None:
@@ -645,7 +867,7 @@ def _parse_pair(value: str) -> Pair:
 
 
 def _default_output_path(pair: Pair) -> Path:
-    return DEFAULT_DREAM_REVIEW_DIR / f"review-{pair.chapter_number:02d}.json"
+    return _default_review_dir(pair.level) / f"review-{pair.chapter_number:02d}.json"
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -653,7 +875,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         prog="dream_director",
         description="Run a Director Spell against one dream chapter.",
     )
-    parser.add_argument("--pair", type=_parse_pair, required=True)
+    parser.add_argument(
+        "--pair",
+        type=_parse_pair,
+        required=True,
+        help='Level 1: block pair "N-N+1". Level 2: level-1 chapter pair, e.g. "1-2".',
+    )
+    parser.add_argument("--level", type=int, choices=(1, 2), default=1)
+    parser.add_argument(
+        "--budget-ratio",
+        type=float,
+        default=LEVEL2_DEFAULT_BUDGET_RATIO,
+        help=f"Level 2 ceiling ratio. Defaults to {LEVEL2_DEFAULT_BUDGET_RATIO}.",
+    )
     parser.add_argument("--chapter", type=Path, required=True)
     parser.add_argument(
         "--transcript",
@@ -692,14 +926,17 @@ async def _async_main(argv: list[str] | None = None) -> None:
     env_path = args.env.expanduser()
     if env_path.exists():
         load_dotenv(env_path)
-    output_path = args.out or _default_output_path(args.pair)
+    pair = Pair(first=args.pair.first, second=args.pair.second, level=args.level)
+    _ = pair.chapter_number  # level 2: validates odd-even chapter adjacency
+    output_path = args.out or _default_output_path(pair)
     report = await run_director_review(
-        pair=args.pair,
+        pair=pair,
         chapter_path=args.chapter,
         transcript_path=args.transcript,
         render_path=args.render,
         output_path=output_path,
         director_model=args.model,
+        budget_ratio=args.budget_ratio if pair.level == 2 else None,
     )
     _print_report_summary(report)
 

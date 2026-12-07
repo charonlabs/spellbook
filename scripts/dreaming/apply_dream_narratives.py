@@ -11,11 +11,21 @@ from pathlib import Path
 from typing import Literal, cast
 
 from pydantic import TypeAdapter
-from scripts.dreaming.dream_merge import DEFAULT_DREAM_CHAPTER_DIR
+from scripts.dreaming.dream_merge import (
+    DEFAULT_DREAM_CHAPTER_DIR,
+    DEFAULT_L2_CHAPTER_DIR,
+)
 from scripts.dreaming.merge_stats import (
     DEFAULT_TRANSCRIPT,
     _apply_tool_result_ttls,
     _build_block_manager,
+)
+from scripts.dreaming.merge_stats_l2 import standing_level1_source
+from spellbook.dreaming.levels import (
+    chapter_block_span,
+    level1_narrative_id,
+    level2_narrative_id,
+    level2_source_chapters,
 )
 from spellbook.ir_types import (
     IRBlock,
@@ -37,6 +47,24 @@ ApplyStatus = Literal["appended", "would_append", "skipped_existing"]
 
 
 @dataclass(frozen=True)
+class ApplyBlockRef:
+    """One further member of a level-2 group (beyond the first child)."""
+
+    block_id: str
+    block_idx: int
+    title: str
+    previous_mode: SemanticBlockMode
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "block_id": self.block_id,
+            "block_idx": self.block_idx,
+            "title": self.title,
+            "previous_mode": self.previous_mode,
+        }
+
+
+@dataclass(frozen=True)
 class ChapterApplyEntry:
     chapter: int
     pair: tuple[int, int]
@@ -55,13 +83,24 @@ class ChapterApplyEntry:
     artifact_records: int
     mode_records: int
     token_count: int | None
+    level: int = 1
+    # Level 2: children beyond ``child_*`` (blocks 3 and 4 of the group) and
+    # the applied tokens of the two level-1 chapters this merge supersedes.
+    extra_children: tuple[ApplyBlockRef, ...] = ()
+    superseded_tokens: int | None = None
 
     @property
     def records_to_append(self) -> int:
         return self.artifact_records + self.mode_records
 
+    @property
+    def projected_relief(self) -> int | None:
+        if self.superseded_tokens is None or self.token_count is None:
+            return None
+        return self.superseded_tokens - self.token_count
+
     def to_dict(self) -> dict[str, object]:
-        return {
+        data: dict[str, object] = {
             "chapter": self.chapter,
             "pair": list(self.pair),
             "narrative_id": self.narrative_id,
@@ -85,6 +124,20 @@ class ChapterApplyEntry:
             "records_to_append": self.records_to_append,
             "token_count": self.token_count,
         }
+        if self.level != 1:
+            data["level"] = self.level
+            data["children"] = [
+                {
+                    "block_id": self.child_block_id,
+                    "block_idx": self.child_block_idx,
+                    "title": self.child_title,
+                    "previous_mode": self.child_previous_mode,
+                },
+                *(child.to_dict() for child in self.extra_children),
+            ]
+            data["superseded_tokens"] = self.superseded_tokens
+            data["projected_relief"] = self.projected_relief
+        return data
 
 
 @dataclass(frozen=True)
@@ -96,6 +149,7 @@ class DreamNarrativeApplyReport:
     force: bool
     chapters_requested: tuple[int, ...]
     entries: list[ChapterApplyEntry] = field(default_factory=list)
+    level: int = 1
 
     @property
     def records_to_append(self) -> int:
@@ -110,7 +164,7 @@ class DreamNarrativeApplyReport:
         return sum(1 for entry in self.entries if entry.status == "skipped_existing")
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        data: dict[str, object] = {
             "transcript_path": str(self.transcript_path),
             "chapter_dir": str(self.chapter_dir),
             "backup_path": str(self.backup_path) if self.backup_path else None,
@@ -123,6 +177,9 @@ class DreamNarrativeApplyReport:
             "skipped_existing": self.skipped_existing,
             "entries": [entry.to_dict() for entry in self.entries],
         }
+        if self.level != 1:
+            data["level"] = self.level
+        return data
 
 
 @dataclass(frozen=True)
@@ -148,9 +205,18 @@ def apply_dream_narratives(
     force: bool = False,
     report_json: Path | None = None,
     write_report: bool = True,
+    level: int = 1,
 ) -> DreamNarrativeApplyReport:
-    """Append pair narrative artifacts and mode records for compiled chapters."""
+    """Append pair narrative artifacts and mode records for compiled chapters.
 
+    Level 2 appends one parent and three child artifacts per merge over blocks
+    already in pair_narrative mode, so it needs no mode records: the newer
+    artifacts supersede the two level-1 chapters, which stay beneath them,
+    inert and recoverable. Rollback is the backup, as every night.
+    """
+
+    if level not in (1, 2):
+        raise ValueError(f"Unsupported narrative level {level}; use 1 or 2.")
     if not chapters:
         raise ValueError("At least one chapter must be selected.")
 
@@ -171,8 +237,9 @@ def apply_dream_narratives(
     turn_id = _last_completed_turn_id(
         rehydrated.records, rehydrated.last_completed_turn
     )
+    plan_fn = _chapter_plan_l2 if level == 2 else _chapter_plan
     plans = [
-        _chapter_plan(
+        plan_fn(
             chapter=chapter,
             chapter_dir=chapter_dir,
             semantic_blocks=rehydrated.semantic_blocks,
@@ -189,7 +256,7 @@ def apply_dream_narratives(
     backup_path: Path | None = None
     dry_run = not apply
     if records and apply:
-        backup_path = _backup_path(transcript_path) if backup else None
+        backup_path = _backup_path(transcript_path, level=level) if backup else None
         _append_records(
             transcript_path=transcript_path,
             records=records,
@@ -205,9 +272,12 @@ def apply_dream_narratives(
         force=force,
         chapters_requested=chapters,
         entries=[plan.entry for plan in plans],
+        level=level,
     )
     if write_report:
-        _write_report(report, report_json or _default_report_path(transcript_path))
+        _write_report(
+            report, report_json or _default_report_path(transcript_path, level=level)
+        )
     return report
 
 
@@ -347,6 +417,234 @@ def _chapter_plan(
     )
 
 
+def _chapter_plan_l2(
+    *,
+    chapter: int,
+    chapter_dir: Path,
+    semantic_blocks: list[IRSemanticBlock],
+    session_id: str,
+    turn: int,
+    turn_id: str,
+    apply: bool,
+    force: bool,
+) -> _ChapterPlan:
+    """Plan one level-2 merge: 1 parent + 3 child artifacts, no mode records.
+
+    The merge must land exactly over the two level-1 chapters it was dreamed
+    from, standing as the mind's memory, and it must free tokens once its pins
+    re-expand. Either failure refuses the whole apply before anything is
+    written.
+    """
+
+    span = chapter_block_span(chapter, 2)
+    first_idx, last_idx = span[0], span[-1]
+    if last_idx >= len(semantic_blocks):
+        raise ValueError(
+            f"Level-2 chapter {chapter} maps to blocks {first_idx}-{last_idx}, "
+            f"but there are only {len(semantic_blocks)} semantic blocks."
+        )
+    group = [semantic_blocks[idx] for idx in span]
+    if [block.idx for block in group] != list(span):
+        raise ValueError(
+            f"Semantic block indices do not match expected span {first_idx}-{last_idx}."
+        )
+
+    compiled_path = _compiled_path(chapter_dir, chapter)
+    compiled = _load_compiled(compiled_path)
+    _validate_compiled_target_l2(compiled, chapter=chapter, span=span)
+    ir_blocks = _compiled_ir_blocks(compiled)
+    _validate_tool_pairs(ir_blocks)
+
+    token_count = _compiled_token_count(compiled)
+    narrative_id = level2_narrative_id(chapter)
+    source_chapter_path = _source_chapter_path(compiled)
+
+    # The two chapters this merge supersedes, as the mind holds them now (or
+    # beneath this same merge, if it already stands).
+    sources = [
+        standing_level1_source(semantic_blocks, source_chapter)
+        for source_chapter in level2_source_chapters(chapter)
+    ]
+    for source in sources:
+        expected_id = level1_narrative_id(source.chapter)
+        if source.parent.narrative_id != expected_id:
+            raise ValueError(
+                f"Level-1 chapter {source.chapter} has narrative id "
+                f"{source.parent.narrative_id}, expected {expected_id}."
+            )
+    superseded_tokens: int | None = None
+    if all(source.parent.toks is not None for source in sources):
+        superseded_tokens = sum(
+            source.parent.toks.tokens for source in sources if source.parent.toks
+        )
+
+    standing = all(
+        (latest := _latest_narrative_artifact(block)) is not None
+        and latest.narrative_id == narrative_id
+        for block in group
+    )
+    if not standing:
+        if token_count is None or superseded_tokens is None:
+            raise ValueError(
+                f"Level-2 chapter {chapter} cannot prove relief: compiled tokens "
+                f"{token_count}, superseded chapters {superseded_tokens}."
+            )
+        if token_count >= superseded_tokens:
+            raise ValueError(
+                f"Level-2 chapter {chapter} compiles to {token_count:,} tokens, not "
+                f"less than the {superseded_tokens:,} tokens of the two chapters it "
+                "would replace. A merge that frees nothing is refused; re-dream it "
+                "leaner."
+            )
+
+    should_append_artifacts = force or not standing
+    # The existing guards, unchanged: every block in the group is already in
+    # pair_narrative mode (standing_level1_source refuses anything else), so
+    # these emit no mode records unless forced.
+    should_append_mode = [force or block.mode != "pair_narrative" for block in group]
+
+    artifact_records: list[IRSemanticBlockArtifactRecord] = []
+    if should_append_artifacts:
+        parent_block = group[0]
+        parent_artifact = IRSemanticBlockPairNarrative(
+            narrative_id=narrative_id,
+            pair=(first_idx, last_idx),
+            chapter_number=chapter,
+            level=2,
+            title=_compiled_title(compiled, chapter),
+            blocks=ir_blocks,
+            toks=_token_count(token_count),
+            source_chapter_path=source_chapter_path,
+            compiled_json_path=str(compiled_path),
+        )
+        artifact_records.append(
+            IRSemanticBlockArtifactRecord(
+                session_id=session_id,
+                block_id=parent_block.id,
+                artifact=parent_artifact,
+                turn=turn,
+                turn_id=turn_id,
+            )
+        )
+        for child_block in group[1:]:
+            artifact_records.append(
+                IRSemanticBlockArtifactRecord(
+                    session_id=session_id,
+                    block_id=child_block.id,
+                    artifact=IRSemanticBlockPairNarrativeChild(
+                        narrative_id=narrative_id,
+                        parent_block_idx=first_idx,
+                        parent_block_id=parent_block.id,
+                        pair=(first_idx, child_block.idx),
+                        chapter_number=chapter,
+                        level=2,
+                    ),
+                    turn=turn,
+                    turn_id=turn_id,
+                )
+            )
+
+    mode_records = [
+        _mode_record(
+            session_id=session_id,
+            block_id=block.id,
+            turn=turn,
+            turn_id=turn_id,
+        )
+        for block, should_append in zip(group, should_append_mode, strict=True)
+        if should_append
+    ]
+
+    status: ApplyStatus
+    if standing and not force:
+        status = "skipped_existing"
+    else:
+        status = "appended" if apply else "would_append"
+
+    parent_block, first_child, *other_children = group
+    entry = ChapterApplyEntry(
+        chapter=chapter,
+        pair=(first_idx, last_idx),
+        narrative_id=narrative_id,
+        compiled_path=compiled_path,
+        source_chapter_path=source_chapter_path,
+        parent_block_id=parent_block.id,
+        parent_block_idx=parent_block.idx,
+        parent_title=parent_block.title,
+        parent_previous_mode=parent_block.mode,
+        child_block_id=first_child.id,
+        child_block_idx=first_child.idx,
+        child_title=first_child.title,
+        child_previous_mode=first_child.mode,
+        status=status,
+        artifact_records=len(artifact_records),
+        mode_records=len(mode_records),
+        token_count=token_count,
+        level=2,
+        extra_children=tuple(
+            ApplyBlockRef(
+                block_id=block.id,
+                block_idx=block.idx,
+                title=block.title,
+                previous_mode=block.mode,
+            )
+            for block in other_children
+        ),
+        superseded_tokens=superseded_tokens,
+    )
+    return _ChapterPlan(
+        entry=entry,
+        artifact_records=artifact_records,
+        mode_records=mode_records,
+    )
+
+
+def _validate_compiled_target_l2(
+    compiled: dict[str, object],
+    *,
+    chapter: int,
+    span: tuple[int, ...],
+) -> None:
+    chapter_obj = compiled.get("chapter")
+    if not isinstance(chapter_obj, dict):
+        raise ValueError(f"Compiled chapter number does not match chapter {chapter}.")
+    chapter_obj = cast(dict[str, object], chapter_obj)
+    if _int_value(chapter_obj.get("number"), default=-1) != chapter:
+        raise ValueError(f"Compiled chapter number does not match chapter {chapter}.")
+
+    target = compiled.get("target")
+    if not isinstance(target, dict):
+        raise ValueError(f"Compiled chapter {chapter} has no target metadata.")
+    target = cast(dict[str, object], target)
+    if _int_value(target.get("level"), default=1) != 2:
+        raise ValueError(
+            f"Compiled chapter {chapter} is not a level-2 merge (target level "
+            f"{target.get('level', 1)}); compile it with --level 2."
+        )
+    expected_pair = (span[0], span[-1])
+    raw_pair = target.get("pair")
+    if not isinstance(raw_pair, list | tuple) or tuple(raw_pair) != expected_pair:
+        raise ValueError(
+            f"Compiled chapter {chapter} targets pair {raw_pair}, expected "
+            f"{expected_pair}."
+        )
+    raw_indices = target.get("semantic_block_indices")
+    if not isinstance(raw_indices, list | tuple) or tuple(raw_indices) != span:
+        raise ValueError(
+            f"Compiled chapter {chapter} targets blocks {raw_indices}, expected "
+            f"{list(span)}."
+        )
+    raw_sources = target.get("source_chapters")
+    expected_sources = level2_source_chapters(chapter)
+    if not isinstance(raw_sources, list | tuple) or tuple(raw_sources) != (
+        expected_sources
+    ):
+        raise ValueError(
+            f"Compiled chapter {chapter} merges chapters {raw_sources}, expected "
+            f"{list(expected_sources)}."
+        )
+
+
 def _pair_for_chapter(chapter: int) -> tuple[int, int]:
     if chapter < 1:
         raise ValueError(f"Chapter number must be positive: {chapter}.")
@@ -395,6 +693,11 @@ def _validate_compiled_target(
     if not isinstance(target, dict):
         raise ValueError(f"Compiled chapter {chapter} has no target metadata.")
     target = cast(dict[str, object], target)
+    if _int_value(target.get("level"), default=1) != 1:
+        raise ValueError(
+            f"Compiled chapter {chapter} is a level-{target.get('level')} merge; "
+            "apply it with --level 2."
+        )
     raw_pair = target.get("pair")
     if not isinstance(raw_pair, list | tuple) or tuple(raw_pair) != pair:
         raise ValueError(
@@ -496,6 +799,22 @@ def _narrative_id(chapter: int, first: int, second: int) -> str:
     return f"dream_chapter_{chapter:02d}_blocks_{first}_{second}"
 
 
+def _latest_narrative_artifact(
+    block: IRSemanticBlock,
+) -> IRSemanticBlockPairNarrative | IRSemanticBlockPairNarrativeChild | None:
+    return next(
+        (
+            artifact
+            for artifact in reversed(block.artifacts)
+            if isinstance(
+                artifact,
+                IRSemanticBlockPairNarrative | IRSemanticBlockPairNarrativeChild,
+            )
+        ),
+        None,
+    )
+
+
 def _has_pair_narrative(block: IRSemanticBlock, narrative_id: str) -> bool:
     return any(
         getattr(artifact, "narrative_id", None) == narrative_id
@@ -570,19 +889,20 @@ def _ensure_trailing_newline(text: str) -> str:
     return text if text.endswith("\n") else text + "\n"
 
 
-def _backup_path(transcript_path: Path) -> Path:
-    candidate = transcript_path.with_suffix(
-        transcript_path.suffix + ".dream-narratives.bak"
-    )
+def _backup_path(transcript_path: Path, *, level: int = 1) -> Path:
+    kind = "dream-narratives" if level == 1 else f"dream-narratives-l{level}"
+    candidate = transcript_path.with_suffix(transcript_path.suffix + f".{kind}.bak")
     if not candidate.exists():
         return candidate
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     return transcript_path.with_suffix(
-        transcript_path.suffix + f".dream-narratives.bak.{timestamp}"
+        transcript_path.suffix + f".{kind}.bak.{timestamp}"
     )
 
 
-def _default_report_path(transcript_path: Path) -> Path:
+def _default_report_path(transcript_path: Path, *, level: int = 1) -> Path:
+    if level != 1:
+        return transcript_path.with_suffix(f".dream-narratives-l{level}-report.json")
     return transcript_path.with_suffix(".dream-narratives-report.json")
 
 
@@ -653,10 +973,23 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"Meta-Claude transcript path. Defaults to {DEFAULT_TRANSCRIPT}.",
     )
     parser.add_argument(
+        "--level",
+        type=int,
+        choices=(1, 2),
+        default=1,
+        help=(
+            "Tree ring to apply. Level 2 appends 1 parent + 3 child artifacts per "
+            "merge over standing chapters (no mode records)."
+        ),
+    )
+    parser.add_argument(
         "--chapter-dir",
         type=Path,
-        default=DEFAULT_DREAM_CHAPTER_DIR,
-        help=f"Compiled chapter directory. Defaults to {DEFAULT_DREAM_CHAPTER_DIR}.",
+        default=None,
+        help=(
+            f"Compiled chapter directory. Defaults to {DEFAULT_DREAM_CHAPTER_DIR} "
+            f"(level 2: {DEFAULT_L2_CHAPTER_DIR})."
+        ),
     )
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument(
@@ -705,15 +1038,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
-    chapters = (
-        _all_compiled_chapters(args.chapter_dir) if args.all else tuple(args.chapters)
+    level = int(args.level)
+    chapter_dir = args.chapter_dir or (
+        DEFAULT_L2_CHAPTER_DIR if level == 2 else DEFAULT_DREAM_CHAPTER_DIR
     )
+    chapters = _all_compiled_chapters(chapter_dir) if args.all else tuple(args.chapters)
     report_path = args.report_json or _default_report_path(
-        args.transcript.expanduser().resolve()
+        args.transcript.expanduser().resolve(), level=level
     )
     report = apply_dream_narratives(
         transcript_path=args.transcript,
-        chapter_dir=args.chapter_dir,
+        chapter_dir=chapter_dir,
+        level=level,
         chapters=chapters,
         apply=args.apply,
         backup=not args.no_backup,
@@ -727,6 +1063,8 @@ def main(argv: list[str] | None = None) -> None:
 
 def _print_report(report: DreamNarrativeApplyReport, report_path: Path) -> None:
     mode = "Dry run" if report.dry_run else "Applied dream narratives"
+    if report.level != 1:
+        mode += f" (level {report.level})"
     print(f"{mode}: {report.transcript_path}")
     print(f"Chapters: {len(report.entries)}")
     print(f"Records to append: {report.records_to_append}")
@@ -749,6 +1087,18 @@ def _print_report(report: DreamNarrativeApplyReport, report_path: Path) -> None:
             f"{tokens:>6}  "
             f"{entry.parent_title[:20]:<20}"
         )
+    relief = [entry for entry in report.entries if entry.projected_relief is not None]
+    if relief:
+        print("")
+        print("Projected relief (superseded chapters -> merge):")
+        for entry in relief:
+            print(
+                f"- chapter {entry.chapter:02d} (blocks {entry.pair[0]}-{entry.pair[1]}): "
+                f"{entry.superseded_tokens:,} -> {entry.token_count:,} "
+                f"(-{entry.projected_relief:,})"
+            )
+        total = sum(entry.projected_relief or 0 for entry in relief)
+        print(f"Total projected relief: {total:,} tokens")
     if report.backup_path is not None:
         print(f"\nBackup: {report.backup_path}")
     print(f"Report: {report_path.expanduser().resolve()}")
