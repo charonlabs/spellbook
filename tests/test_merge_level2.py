@@ -757,7 +757,10 @@ async def test_merge_stats_l2_renders_both_chapters_from_the_transcript(
     toks = [_parent_tokens(rehydrated.semantic_blocks[idx]) for idx in (0, 2)]
     assert stats.level == 2
     assert stats.full_count.tokens == sum(toks)
-    assert stats.summary_count.tokens == level2_ceiling(sum(toks), 0.55)
+    pin_total = sum(pin.tokens for pin in stats.pins)
+    # Rebase (patient-confirmed, Day 265): the ratio applies to compressible
+    # content only; pins pass through verbatim.
+    assert stats.summary_count.tokens == level2_ceiling(sum(toks) - pin_total, 0.55)
     assert [line.chapter for line in stats.source_chapters] == [1, 2]
     assert [line.idx for line in stats.block_lines] == [0, 1, 2, 3]
     assert [pin.title for pin in stats.pins] == [PIN_TITLE]

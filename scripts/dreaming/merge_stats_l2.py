@@ -235,8 +235,6 @@ async def merge_stats_l2(
         ),
         "api",
     )
-    ceiling = level2_ceiling(source_tokens, budget_ratio)
-
     span = chapter_block_span(l2_chapter, 2)
     semantic_blocks = [rehydrated.semantic_blocks[idx] for idx in span]
     placed_pins = _placed_pins(rehydrated, sources)
@@ -265,6 +263,15 @@ async def merge_stats_l2(
                 facet_id=placed.pin_range.pin.facet_id,
             )
         )
+
+    # The patient's ratio applies to COMPRESSIBLE content only: pins pass
+    # through compile verbatim (incompressible by covenant), so counting them
+    # in the base would double-charge immovable mass. Rebase confirmed by the
+    # patient, Day 265: ceiling = ratio x (source - pins) + pins' own passage
+    # is implicit in apply's shrink check.
+    pin_total = sum(pin.tokens for pin in pin_counts)
+    compressible = max(source_tokens - pin_total, 0)
+    ceiling = level2_ceiling(compressible, budget_ratio)
 
     resolved_render_path: Path | None = None
     if render_path is not None:
