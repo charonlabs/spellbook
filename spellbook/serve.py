@@ -341,7 +341,7 @@ def compose_system_prompt(
         cwd=cwd,
         user_name=user_name,
         base_dir=orientation_base,
-        prefix_policy=prefix_policy or "legacy"
+        prefix_policy=prefix_policy or "legacy",
     )
 
     if overrides.role is not None:
@@ -384,7 +384,7 @@ def _build_orientation(
     cwd: Path,
     user_name: str,
     base_dir: Path,
-    prefix_policy: PrefixPolicy | None = None
+    prefix_policy: PrefixPolicy | None = None,
 ) -> str:
     normalized = value.strip()
     if prefix_policy is None:
@@ -393,9 +393,13 @@ def _build_orientation(
         try:
             return build_core_orientation(model, cwd=cwd, user_name=user_name)
         except ValueError:
-            return build_default_orientation(model, cwd=cwd, user_name=user_name, prefix_policy=prefix_policy)
+            return build_default_orientation(
+                model, cwd=cwd, user_name=user_name, prefix_policy=prefix_policy
+            )
     if normalized == "default":
-        return build_default_orientation(model, cwd=cwd, user_name=user_name, prefix_policy=prefix_policy)
+        return build_default_orientation(
+            model, cwd=cwd, user_name=user_name, prefix_policy=prefix_policy
+        )
     orientation_path = _resolve_path(Path(normalized), base_dir=base_dir)
     try:
         return build_orientation_from_file(

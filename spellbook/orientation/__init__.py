@@ -83,7 +83,9 @@ def build_core_orientation(model: str, *, cwd: Path, user_name: str) -> str:
     )
 
 
-def build_default_orientation(model: str, *, cwd: Path, user_name: str, prefix_policy: str | None = None) -> str:
+def build_default_orientation(
+    model: str, *, cwd: Path, user_name: str, prefix_policy: str | None = None
+) -> str:
     """Render the general harness orientation for any model slug."""
     if prefix_policy == "epoch":
         return build_orientation_from_file(

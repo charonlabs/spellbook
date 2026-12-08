@@ -130,14 +130,33 @@ class _ModeRecorder:
         self.batches.append(tuple(modes))
 
 
+def _is_level2_narrative(line: str) -> bool:
+    if '"semantic_block_artifact"' not in line:
+        return False
+    artifact = json.loads(line).get("artifact") or {}
+    return (
+        artifact.get("type") in ("pair_narrative", "pair_narrative_child")
+        and artifact.get("level", 1) >= 2
+    )
+
+
 def _copy_live_session(root: Path) -> Path:
     copy = root / "meta-claude" / "transcript.jsonl"
     copy.parent.mkdir(parents=True)
     shutil.copy2(LIVE_TRANSCRIPT, copy)
-    # meta may be mid-write: keep only complete lines.
+    # meta may be mid-write: keep only complete lines. The live tree has since
+    # grown its own level-2 ring; the transcript is append-only, so the prefix
+    # before the first level-2 artifact is exactly the world this rehearses.
     text = copy.read_text(encoding="utf-8")
-    if not text.endswith("\n"):
-        copy.write_text(text[: text.rfind("\n") + 1], encoding="utf-8")
+    lines = text.splitlines(keepends=True)
+    if lines and not lines[-1].endswith("\n"):
+        lines = lines[:-1]
+    first_level2 = next(
+        (i for i, line in enumerate(lines) if _is_level2_narrative(line)), len(lines)
+    )
+    pre_merge = "".join(lines[:first_level2])
+    if pre_merge != text:
+        copy.write_text(pre_merge, encoding="utf-8")
     blobs = LIVE_SESSION / "blobs"
     if blobs.exists():
         shutil.copytree(blobs, copy.parent / "blobs")
@@ -292,7 +311,7 @@ def test_every_existing_record_still_validates() -> None:
     the new IR, and every pair-narrative record re-serializes byte-for-byte."""
 
     adapter: TypeAdapter[IRRecord] = TypeAdapter(IRRecord)
-    narrative_records = 0
+    narrative_records = 0  # level 1; the live level-2 ring validates alongside
     with LIVE_TRANSCRIPT.open(encoding="utf-8") as transcript:
         lines = transcript.readlines()
     if lines and not lines[-1].endswith("\n"):
@@ -306,8 +325,8 @@ def test_every_existing_record_still_validates() -> None:
             record.artifact,
             IRSemanticBlockPairNarrative | IRSemanticBlockPairNarrativeChild,
         ):
-            narrative_records += 1
-            assert record.artifact.level == 1
+            assert record.artifact.level in (1, 2)
+            narrative_records += record.artifact.level == 1
             assert record.model_dump_json() == line
     assert narrative_records >= 122  # 61 chapters, parent + child each
 
