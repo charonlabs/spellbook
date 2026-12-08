@@ -189,8 +189,42 @@ Spellbook ships with a complete tool surface:
 | **Memory** | Reflect, Forget, Pin, Recall, Sleep |
 | **Web** | WebSearch, WebRead, WebAnswer |
 | **Skills** | Skill (progressive discovery) |
+| **Background** | Python (opt-in: `tools.python_enabled`) |
 
 Tools are registered in a typed `ToolRegistry` with Pydantic input models and structured results. Adding a tool is: define an input model, write an async handler, register it.
+
+### The Python tool
+
+An opt-in background async REPL. The entity submits code and its turn is free
+at once; the program runs as a task on the session's event loop, and its
+`print()` output (stdout and stderr) comes back as `python` notification
+conduits — prefixed `[Python]`, or `[Python::name]` for a named program —
+followed by `✓ completed` or `✗ error: ...` with a traceback.
+
+```toml
+[tools]
+python_enabled = false   # true adds the Python tool (CLI: --python-enabled / --no-python-enabled)
+```
+
+- **Actions:** `run` (default; `code`, optional `name`), `cancel` (`name`, or an
+  unnamed program's id like `#3`), `list`. Up to 16 programs run at once.
+- **Async REPL:** top-level `await` works (`PyCF_ALLOW_TOP_LEVEL_AWAIT`).
+  Syntax errors are refused immediately as tool errors; nothing runs.
+- **Namespace:** one per session, shared by every program, lost on restart. A
+  program that errors rolls back the top-level names *it* bound; a concurrent
+  program's bindings are left alone. Cancelling keeps what was set.
+- **Delivery:** output written between two `await`s is one conduit. Each conduit
+  goes through the same `handle_conduit` routing as `POST /conduit`, so it wakes
+  an idle entity and becomes a footer mid-turn. Messages over 4096 characters
+  are truncated and the full text is saved to `/tmp/.python/{name}/out-{n}.txt`
+  (`unnamed/` for unnamed programs).
+- **Isolation:** only writes made inside a program (including tasks and
+  `asyncio.to_thread` work it spawns) are captured; the server's own output
+  passes through. Programs share the session loop, so blocking code blocks the
+  entity: the tool description tells it to use `asyncio.to_thread`. Subprocess
+  output written straight to file descriptors is not captured, and `input()` is
+  disabled.
+- Running locally in the server process for now: no Provider sandbox routing.
 
 ### Tools through the Chorus Provider
 

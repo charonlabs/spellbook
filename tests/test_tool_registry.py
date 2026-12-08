@@ -228,6 +228,7 @@ class TestToolSurfaces:
             "CompleteBlock",
             "Summarize",
             "Sleep",
+            "Python",
             "SubmitResult",
         }
 

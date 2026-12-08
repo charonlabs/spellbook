@@ -47,6 +47,7 @@ from spellbook.rehydrator import Rehydrator
 from spellbook.round_lifecycle import CompositeRoundLifecycle
 from spellbook.session_lifecycle import SessionContext
 from spellbook.session_manager import SessionBuilder, SessionManager
+from spellbook.tools.python import PYTHON_CONDUIT_SOURCE, PythonRuntime
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +80,7 @@ class CoreAppRuntime:
         self._last_surface_time: datetime | None = None
         self._last_reported_surface: str | None = None
         self._minecraft_surface: MinecraftSurface | None = None
+        self._python_runtime: PythonRuntime | None = None
 
     @property
     def session(self) -> SessionManager | None:
@@ -118,6 +120,7 @@ class CoreAppRuntime:
         )
         self._session = session
         self._bind_minecraft_surface(session)
+        self._bind_python_runtime(session)
         self._session_task = asyncio.create_task(session.run())
         self._session_task.add_done_callback(self._on_session_task_done)
         if session.config.profile.hearth:
@@ -581,6 +584,27 @@ class CoreAppRuntime:
             },
         )
 
+    def _bind_python_runtime(self, session: SessionManager) -> None:
+        executor = getattr(session, "executor", None)
+        meta = getattr(executor, "meta", None)
+        python_runtime = getattr(meta, "python_runtime", None)
+        if not isinstance(python_runtime, PythonRuntime):
+            return
+        self._python_runtime = python_runtime
+        python_runtime.bind_delivery(self._deliver_python_output)
+
+    async def _deliver_python_output(
+        self, content: str, metadata: dict[str, Any]
+    ) -> None:
+        # The same routing POST /conduit uses: a notification wakes an idle
+        # entity and becomes a footer while it is mid-turn.
+        await self.handle_conduit(
+            conduit_type="notification",
+            source=PYTHON_CONDUIT_SOURCE,
+            content=content,
+            metadata=metadata,
+        )
+
     async def shutdown(self) -> None:
         """Stop the session loop and close live subscriptions."""
         async with self._shutdown_lock:
@@ -598,6 +622,9 @@ class CoreAppRuntime:
 
             if self._minecraft_surface is not None:
                 await self._minecraft_surface.close()
+
+            if self._python_runtime is not None:
+                await self._python_runtime.close()
 
             if session is not None:
                 await session.shutdown()

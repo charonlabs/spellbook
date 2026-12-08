@@ -158,6 +158,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Allow plain HTTP to a non-loopback Provider (trusted networks only).",
     )
+    serve.add_argument(
+        "--python-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override tools.python_enabled: the background Python REPL tool.",
+    )
     serve.add_argument("--host", default=DEFAULT_HOST)
     serve.add_argument("--port", type=int, default=DEFAULT_PORT)
     serve.add_argument("--env", type=Path, default=DEFAULT_ENV_PATH)
@@ -242,6 +248,7 @@ def _overrides_from_args(args: argparse.Namespace) -> ServeOverrides:
         provider_token_file=args.provider_token_file,
         provider_host_header=args.provider_host_header,
         provider_allow_insecure_http=args.provider_allow_insecure_http,
+        python_enabled=args.python_enabled,
     )
 
 
