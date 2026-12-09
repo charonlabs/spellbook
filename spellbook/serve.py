@@ -144,6 +144,8 @@ class ToolsSection(_Section):
     # "familiar" manages its own sandboxes; other roles need provider_sandbox_id.
     provider_role: str = "builder"
     provider_sandbox_id: str = ""
+    # The Python tool: a background async REPL whose print() returns as conduits.
+    python_enabled: bool = False
 
 
 class EntityFile(_Section):
@@ -212,6 +214,7 @@ class ServeOverrides:
     provider_token_file: Path | None = None
     provider_host_header: str | None = None
     provider_allow_insecure_http: bool | None = None
+    python_enabled: bool | None = None
 
 
 def load_entity_file(path: Path | None) -> LoadedEntityFile:
@@ -387,6 +390,7 @@ def build_spellbook_config(
             if tools.provider_ca_file is not None
             else None
         ),
+        "python_enabled": _prefer(overrides.python_enabled, tools.python_enabled),
         "session_type": _prefer(overrides.session_type, entity.session_type),
         "cwd": cwd,
         "system_prompt": system_prompt,

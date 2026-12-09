@@ -351,6 +351,7 @@ class SessionManager:
                 body_url=config.body_url,
                 minecraft_url=config.minecraft_url,
                 sleep_enabled=config.sleep_enabled,
+                python_enabled=config.python_enabled,
                 prefix_policy=config.prefix_policy,
             )
             initial_recorder = Recorder(
@@ -386,6 +387,7 @@ class SessionManager:
             body_url=config.body_url,
             minecraft_url=config.minecraft_url,
             sleep_enabled=config.sleep_enabled,
+            python_enabled=config.python_enabled,
             prefix_policy=config.prefix_policy,
         )
         skill_manager = SkillManager(config=config)

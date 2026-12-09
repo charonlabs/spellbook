@@ -574,6 +574,7 @@ class ForkRunner:
                     body_url=config.body_url,
                     minecraft_url=config.minecraft_url,
                     sleep_enabled=config.sleep_enabled,
+                    python_enabled=config.python_enabled,
                     prefix_policy=config.prefix_policy,
                 )
                 update.update({"config": config, "tools": tool_registry.records})

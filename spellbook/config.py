@@ -127,6 +127,8 @@ class SpellbookConfig(BaseModel, frozen=True):
     provider_role: str = "builder"
     provider_sandbox_id: str | None = None
     sleep_enabled: bool = False
+    # Background async Python REPL whose print() returns as conduits.
+    python_enabled: bool = False
     prefix_policy: PrefixPolicy = "legacy"
     session_type: SessionType = "main"
     profile: SessionProfile = Field(

@@ -58,6 +58,7 @@ from ..ir_types import (
 if TYPE_CHECKING:
     from ..homunculus.homunculus import Homunculus
     from .provider_bash import ProviderBash
+    from .python import PythonRuntime
     from ..session_lifecycle import DreamingRuntime
 
 
@@ -109,6 +110,8 @@ class ToolMetadata:
     # Latest human-authored message; Provider safety-review context. Never
     # model output (maintained by HumanContextRoundLifecycle).
     last_human_message: str | None = None
+    # Set when config.python_enabled: the session's background Python REPL.
+    python_runtime: PythonRuntime | None = None
 
 
 # I'm using inheritance here b/c idk how to do the union thingy with dataclasses
@@ -179,6 +182,7 @@ def build_tool_metadata(
                 minecraft_surface=_build_minecraft_surface(config.minecraft_url),
                 show_public_host=config.show_public_host,
                 provider_bash=build_provider_bash(config),
+                python_runtime=build_python_runtime(config),
             )
         case "block_detector":
             assert isinstance(fork_config, BlockDetectorConfig)
@@ -275,6 +279,15 @@ def build_provider_bash(config: SpellbookConfig) -> ProviderBash | None:
         tls_verify=config.provider_tls_verify,
         ca_file=config.provider_ca_file,
     )
+
+
+def build_python_runtime(config: SpellbookConfig) -> PythonRuntime | None:
+    """The session's background Python REPL, or None when the tool is off."""
+    if not config.python_enabled:
+        return None
+    from .python import PythonRuntime
+
+    return PythonRuntime()
 
 
 def _build_minecraft_surface(minecraft_url: str | None) -> object | None:

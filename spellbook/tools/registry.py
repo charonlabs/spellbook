@@ -53,6 +53,7 @@ from .self_work import (
     REFLECT_TOOL,
     REFLECT_TOOL_RESULTS_TOOL,
 )
+from .python import PYTHON_TOOL
 from .sleep import SLEEP_TOOL
 
 CATEGORY_HIERARCHY: dict[str, frozenset[str]] = {
@@ -138,6 +139,7 @@ class ToolRegistry(BaseModel, frozen=True):
         body_url: str | None = None,
         minecraft_url: str | None = None,
         sleep_enabled: bool = False,
+        python_enabled: bool = False,
         prefix_policy: PrefixPolicy = "legacy",
     ) -> "ToolRegistry":
         if surface == "custom" and custom is None:
@@ -150,6 +152,7 @@ class ToolRegistry(BaseModel, frozen=True):
                 body_enabled=body_url is not None,
                 minecraft_enabled=minecraft_url is not None,
                 sleep_enabled=sleep_enabled,
+                python_enabled=python_enabled,
                 prefix_policy=prefix_policy,
             )
             custom_tools = [
@@ -169,6 +172,7 @@ class ToolRegistry(BaseModel, frozen=True):
                 body_url=body_url,
                 minecraft_url=minecraft_url,
                 sleep_enabled=sleep_enabled,
+                python_enabled=python_enabled,
                 prefix_policy=prefix_policy,
             )
             return cls(
@@ -181,6 +185,7 @@ class ToolRegistry(BaseModel, frozen=True):
             body_enabled=body_url is not None,
             minecraft_enabled=minecraft_url is not None,
             sleep_enabled=sleep_enabled,
+            python_enabled=python_enabled,
             prefix_policy=prefix_policy,
         )
         if surface != "main":
@@ -273,6 +278,7 @@ def _main_tools(
     body_enabled: bool,
     minecraft_enabled: bool,
     sleep_enabled: bool = False,
+    python_enabled: bool = False,
     prefix_policy: PrefixPolicy = "legacy",
 ) -> list[Tool[Any]]:
     tools = list(MAIN_TOOLS)
@@ -283,7 +289,10 @@ def _main_tools(
     if minecraft_enabled:
         tools.append(MINECRAFT_TOOL)
     if sleep_enabled:
-        return [*tools, SLEEP_TOOL]
+        tools.append(SLEEP_TOOL)
+    if python_enabled:
+        # Last, so enabling it on a resumed entity extends the cached prefix.
+        tools.append(PYTHON_TOOL)
     return tools
 
 
@@ -293,6 +302,7 @@ def _tools_for_surface(
     body_enabled: bool,
     minecraft_enabled: bool,
     sleep_enabled: bool = False,
+    python_enabled: bool = False,
     prefix_policy: PrefixPolicy = "legacy",
 ) -> list[Tool[Any]]:
     if surface == "main":
@@ -300,6 +310,7 @@ def _tools_for_surface(
             body_enabled=body_enabled,
             minecraft_enabled=minecraft_enabled,
             sleep_enabled=sleep_enabled,
+            python_enabled=python_enabled,
             prefix_policy=prefix_policy,
         )
     return TOOLS_BY_SURFACE[surface]
@@ -309,6 +320,7 @@ def _tools_for_surface(
 ALL_TOOLS: list[Tool[Any]] = (
     BODY_ENABLED_MAIN_TOOLS
     + [SLEEP_TOOL]  # gated out of default MAIN_TOOLS, but always a KNOWN tool
+    + [PYTHON_TOOL]  # likewise gated (python_enabled), always KNOWN
     + [MINECRAFT_TOOL]
     + BLOCK_DETECTOR_TOOLS
     + BLOCK_SUMMARIZER_TOOLS
