@@ -10,4 +10,6 @@ Run Python in the background. The tool returns at once and your turn is free; th
 
 Programs run on the same event loop as you. Blocking code (`time.sleep`, heavy CPU work, synchronous network calls) freezes you until it finishes. Use `await asyncio.sleep(...)` and wrap blocking work in `await asyncio.to_thread(fn, ...)`. `input()` is unavailable. Use absolute paths. Subprocess output is not captured: use `subprocess.run(..., capture_output=True, text=True)` and print the result.
 
+To orchestrate other entities, `from chorus_sdk import summon, send, dismiss, rest, status, entities, last`. Calls are fire-and-forget: `send(builder, "...")` returns at once and the reply comes back as a conduit. Await queries (`await status()`), or `await send(x, msg, wait=True)` when the program needs the reply. `help(chorus_sdk)` explains the rest.
+
 Use Bash for quick one-off commands. Use Python for background work, long waits, and anything that needs libraries or async coordination.

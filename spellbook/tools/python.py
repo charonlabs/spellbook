@@ -31,6 +31,7 @@ import ast
 import asyncio
 import builtins
 import contextvars
+import importlib
 import inspect
 import itertools
 import linecache
@@ -79,6 +80,31 @@ ConduitDelivery = Callable[[str, dict[str, Any]], Awaitable[None]]
 
 _MISSING = object()
 _runtime_tags = itertools.count(1)
+
+# Libraries programs import by a short name: ``from chorus_sdk import send``.
+# They live inside the spellbook package, so they are aliased into
+# ``sys.modules`` rather than put on ``sys.path`` (which would also expose
+# every spellbook module, ``config`` and ``tools`` included, as top-level names).
+SDK_ALIASES: dict[str, str] = {"chorus_sdk": "spellbook.chorus_sdk"}
+
+
+def install_sdk_aliases() -> None:
+    """Make each SDK importable by its short name, submodules included.
+
+    Submodules are aliased too, so ``chorus_sdk.models.EntityHandle`` and
+    ``spellbook.chorus_sdk.models.EntityHandle`` are one class, not two.
+    Idempotent; never replaces a real top-level module of the same name.
+    """
+
+    for alias, target in SDK_ALIASES.items():
+        existing = sys.modules.get(alias)
+        if existing is not None and existing.__name__ != target:
+            continue
+        importlib.import_module(target)
+        prefix = target + "."
+        for name, module in list(sys.modules.items()):
+            if name == target or name.startswith(prefix):
+                sys.modules.setdefault(alias + name[len(target) :], module)
 
 
 class PythonInput(BaseModel):
@@ -304,6 +330,7 @@ class PythonRuntime:
         self.flush_delay = flush_delay
         self.max_conduit_chars = max_conduit_chars
         self.max_running = max_running
+        install_sdk_aliases()
         self._tag = next(_runtime_tags)
         self._module_name = f"__python_{self._tag}__"
         module = types.ModuleType(self._module_name)
