@@ -192,12 +192,13 @@ skills, injection, footer delivery, and the hearth scheduler.
 
 ## 3. One round, hook by hook
 
-The composite lifecycle executes subscribers serially in list order. The app
-adds its event lifecycle at the front; build then supplies recording,
-Homunculus, optional skills, optional inbound injection, optional timekeeper,
-and footer delivery; callers may add a post lifecycle.
-[`round_lifecycle.py:66-108`](../spellbook/round_lifecycle.py#L66),
-[`session_manager.py:421-459`](../spellbook/session_manager.py#L421),
+The session's `HookBus` runs subscribers serially in subscription order. The app
+adds its event lifecycle at the front; build then subscribes recording, the
+Homunculus subsystems one by one, optional skills, optional inbound injection,
+optional timekeeper, and footer delivery; callers may add a post lifecycle. The
+full event-by-event order is in the module docstring.
+[`hookbus.py`](../spellbook/hookbus.py),
+[`session_manager.py`](../spellbook/session_manager.py),
 [`runtime.py:93-103`](../spellbook/app/runtime.py#L93)
 
 ### R0 — `before_round`

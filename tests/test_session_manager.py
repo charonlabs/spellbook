@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
-from typing import Any, Never, Sequence, cast
+from typing import Any, Never, Sequence, cast, get_args
 
 import pytest
 from pydantic import BaseModel
@@ -23,6 +23,7 @@ from spellbook.fork import (
 from spellbook.generator import Generator
 from spellbook.homunculus import Homunculus
 from spellbook.homunculus.homunculus import HomunculusRoundLifecycle
+from spellbook.hookbus import HookBus, RoundEvent, SessionEvent
 from spellbook.inbound import InboundInjectionRoundLifecycle, InboundMessageQueue
 from spellbook.ir_types import (
     InboundDelivery,
@@ -71,7 +72,6 @@ from spellbook.round_lifecycle import (
 from spellbook.loop import run_loop
 from spellbook.serve import build_spellbook_config, load_entity_file
 from spellbook.session_lifecycle import (
-    CompositeSessionLifecycle,
     DreamingOutcome,
     SessionContext,
     SessionLifecycle,
@@ -487,19 +487,31 @@ def _write_skill(
     return path
 
 
+HOMUNCULUS_SUBSCRIBERS = [
+    "ContextHistoryRoundLifecycle",
+    "GasGaugeRoundLifecycle",
+    "ContextEditRoundLifecycle",
+    "NurseryRoundLifecycle",
+    "ToolResultTTLRoundLifecycle",
+    "PlannerRoundLifecycle",
+    "RerenderRoundLifecycle",
+]
+
+
+def _subscriber_names(bus: HookBus, event_types: tuple[type, ...]) -> list[str]:
+    return list(
+        dict.fromkeys(s.name for s in bus.subscriptions if s.event_type in event_types)
+    )
+
+
 def _round_lifecycle_names(manager: SessionManager) -> list[str]:
-    assert isinstance(manager.round_lifecycle, CompositeRoundLifecycle)
-    return [
-        type(lifecycle).__name__ for lifecycle in manager.round_lifecycle._lifecycles
-    ]
+    assert isinstance(manager.round_lifecycle, HookBus)
+    return _subscriber_names(manager.round_lifecycle, get_args(RoundEvent))
 
 
 def _session_lifecycle_names(manager: SessionManager) -> list[str]:
-    if not isinstance(manager.session_lifecycle, CompositeSessionLifecycle):
-        return [type(manager.session_lifecycle).__name__]
-    return [
-        type(lifecycle).__name__ for lifecycle in manager.session_lifecycle._lifecycles
-    ]
+    assert isinstance(manager.session_lifecycle, HookBus)
+    return _subscriber_names(manager.session_lifecycle, get_args(SessionEvent))
 
 
 def _detector_fork_config() -> BlockDetectorConfig:
@@ -537,7 +549,7 @@ class TestSessionProfileBuild:
                 "tool_names": DEFAULT_TOOL_REGISTRY.tool_names,
                 "round_lifecycles": [
                     "RecordingRoundLifecycle",
-                    "HomunculusRoundLifecycle",
+                    *HOMUNCULUS_SUBSCRIBERS,
                     "SkillManagerRoundLifecycle",
                     "InboundInjectionRoundLifecycle",
                     "TimekeeperRoundLifecycle",
@@ -545,7 +557,6 @@ class TestSessionProfileBuild:
                 ],
                 "session_lifecycles": [
                     "TimekeeperSessionLifecycle",
-                    "SessionLifecycle",
                 ],
                 "meta_type": ToolMetadata,
             },
@@ -570,10 +581,10 @@ class TestSessionProfileBuild:
                 },
                 "round_lifecycles": [
                     "RecordingRoundLifecycle",
-                    "HomunculusRoundLifecycle",
+                    *HOMUNCULUS_SUBSCRIBERS,
                     "FooterControllerRoundLifecycle",
                 ],
-                "session_lifecycles": ["SessionLifecycle"],
+                "session_lifecycles": [],
                 "meta_type": ToolMetadata,
             },
             {
@@ -588,11 +599,11 @@ class TestSessionProfileBuild:
                 "tool_names": {"Skill"},
                 "round_lifecycles": [
                     "RecordingRoundLifecycle",
-                    "HomunculusRoundLifecycle",
+                    *HOMUNCULUS_SUBSCRIBERS,
                     "SkillManagerRoundLifecycle",
                     "FooterControllerRoundLifecycle",
                 ],
-                "session_lifecycles": ["SessionLifecycle"],
+                "session_lifecycles": [],
                 "meta_type": ToolMetadata,
             },
             {
@@ -613,7 +624,7 @@ class TestSessionProfileBuild:
                     "RecordingRoundLifecycle",
                     "ContextHistoryRoundLifecycle",
                 ],
-                "session_lifecycles": ["SessionLifecycle"],
+                "session_lifecycles": [],
                 "meta_type": BlockDetectorToolMetadata,
             },
             {
@@ -630,7 +641,7 @@ class TestSessionProfileBuild:
                     "RecordingRoundLifecycle",
                     "ContextHistoryRoundLifecycle",
                 ],
-                "session_lifecycles": ["SessionLifecycle"],
+                "session_lifecycles": [],
                 "meta_type": BlockSummarizerToolMetadata,
             },
         ],
@@ -731,10 +742,10 @@ class TestSessionProfileBuild:
         assert isinstance(manager.executor.meta, QuantumForkToolMetadata)
         assert _round_lifecycle_names(manager) == [
             "RecordingRoundLifecycle",
-            "HomunculusRoundLifecycle",
+            *HOMUNCULUS_SUBSCRIBERS,
             "FooterControllerRoundLifecycle",
         ]
-        assert _session_lifecycle_names(manager) == ["SessionLifecycle"]
+        assert _session_lifecycle_names(manager) == []
 
         await manager.homunculus.render_context(
             [IRUserTextBlock(text="quantum context", origin="human")]

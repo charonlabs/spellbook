@@ -17,6 +17,7 @@ from spellbook.ir_types import (
 )
 from spellbook.round_lifecycle import RoundContext, RoundLifecycle
 from spellbook.session_lifecycle import (
+    CompositeSessionLifecycle,
     DreamingOutcome,
     SessionContext,
     SessionLifecycle,
@@ -53,19 +54,34 @@ class AppRoundLifecycle(RoundLifecycle):
             self._bus.publish(event=ContextBlockAddedEvent(block=block))
 
 
-class AppSessionLifecycle(SessionLifecycle):
-    """Session lifecycle for the App Server."""
+class ActiveSurfaceSessionLifecycle(SessionLifecycle):
+    """Tell the runtime which surface a turn came from, before it starts."""
 
-    def __init__(
-        self,
-        bus: AppEventBus,
-        *,
-        before_turn_started: TurnStartedHook | None = None,
-        after_turn_ended: TurnEndedHook | None = None,
-    ):
-        self._bus = bus
+    def __init__(self, before_turn_started: TurnStartedHook):
         self._before_turn_started = before_turn_started
+
+    async def on_turn_started(self, ctx: SessionContext, turn_id: str) -> None:
+        assert ctx.inbound is not None
+        await self._before_turn_started(ctx, turn_id)
+
+
+class ActivityClockSessionLifecycle(SessionLifecycle):
+    """Tell the runtime a turn ended. The hearth measures idle time from here."""
+
+    def __init__(self, after_turn_ended: TurnEndedHook):
         self._after_turn_ended = after_turn_ended
+
+    async def on_turn_ended(
+        self, ctx: SessionContext, result: IRLoopResult, turn_id: str
+    ) -> None:
+        await self._after_turn_ended(ctx, result, turn_id)
+
+
+class AppEventSessionLifecycle(SessionLifecycle):
+    """Publish session transitions to app-server clients."""
+
+    def __init__(self, bus: AppEventBus):
+        self._bus = bus
 
     async def on_enter_idle(self, ctx: SessionContext) -> None:
         self._bus.publish(event=RuntimeStateEvent(state="idle"))
@@ -76,9 +92,6 @@ class AppSessionLifecycle(SessionLifecycle):
 
     async def on_turn_started(self, ctx: SessionContext, turn_id: str) -> None:
         assert ctx.inbound is not None
-        if self._before_turn_started is not None:
-            await self._before_turn_started(ctx, turn_id)
-
         self._bus.publish(
             event=TurnStartedEvent(
                 turn=ctx.turn_idx, turn_id=turn_id, message=ctx.inbound
@@ -88,9 +101,6 @@ class AppSessionLifecycle(SessionLifecycle):
     async def on_turn_ended(
         self, ctx: SessionContext, result: IRLoopResult, turn_id: str
     ) -> None:
-        if self._after_turn_ended is not None:
-            await self._after_turn_ended(ctx, result, turn_id)
-
         self._bus.publish(
             event=TurnEndedEvent(turn=ctx.turn_idx, turn_id=turn_id, result=result)
         )
@@ -119,3 +129,24 @@ class AppSessionLifecycle(SessionLifecycle):
 
     async def on_shutdown(self, ctx: SessionContext) -> None:
         self._bus.publish(event=RuntimeStateEvent(state="suspended"))
+
+
+class AppSessionLifecycle(CompositeSessionLifecycle):
+    """The app server's session subscribers.
+
+    The runtime's own state is updated before clients hear about the turn."""
+
+    def __init__(
+        self,
+        bus: AppEventBus,
+        *,
+        before_turn_started: TurnStartedHook | None = None,
+        after_turn_ended: TurnEndedHook | None = None,
+    ):
+        lifecycles: list[SessionLifecycle] = []
+        if before_turn_started is not None:
+            lifecycles.append(ActiveSurfaceSessionLifecycle(before_turn_started))
+        if after_turn_ended is not None:
+            lifecycles.append(ActivityClockSessionLifecycle(after_turn_ended))
+        lifecycles.append(AppEventSessionLifecycle(bus))
+        super().__init__(lifecycles)

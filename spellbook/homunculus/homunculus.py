@@ -50,7 +50,11 @@ from spellbook.homunculus.tool_result_ttl import (
 )
 from spellbook.nursery import Nursery
 from spellbook.recorder import Recorder
-from spellbook.round_lifecycle import RoundContext, RoundLifecycle
+from spellbook.round_lifecycle import (
+    CompositeRoundLifecycle,
+    RoundContext,
+    RoundLifecycle,
+)
 
 from ..ir_types import (
     IRBlock,
@@ -332,7 +336,7 @@ class Homunculus:
                     # Nothing collapsible (e.g. empty output) — nothing to show.
                     continue
 
-    def _observe_context_edits(self, generation: IRGeneration) -> None:
+    def observe_context_edits(self, generation: IRGeneration) -> None:
         """Tell the entity when server-side clearing removes more of its old
         tool results — server edits are still edits, never silent ones."""
         cleared = max(
@@ -1010,15 +1014,29 @@ class Homunculus:
         await self._block_manager.append_context_blocks(blocks, usage=usage)
 
     async def integrate_generation(self, generation: IRGeneration) -> None:
-        """Absorb a generation's output"""
+        """Absorb a generation's output without a lifecycle.
+
+        Same steps in the same order as ``HomunculusRoundLifecycle``'s
+        ``after_generate``."""
         await self.integrate_context_blocks(generation.blocks, usage=generation.usage)
-        if generation.usage is not None:
-            self._gas_gauge.observe(generation.usage.total_input_tokens)
-        self._observe_context_edits(generation)
+        self.observe_usage(generation)
+        self.observe_context_edits(generation)
 
     async def integrate_execution(self, execution: IRExecution) -> None:
-        """Absorb an execution's output"""
+        """Absorb an execution's output without a lifecycle.
+
+        Same steps in the same order as ``HomunculusRoundLifecycle``'s
+        ``after_execute``."""
         await self.integrate_context_blocks(execution.blocks)
+        self.observe_tool_results(execution)
+
+    def observe_usage(self, generation: IRGeneration) -> None:
+        """Feed the gas gauge."""
+        if generation.usage is not None:
+            self._gas_gauge.observe(generation.usage.total_input_tokens)
+
+    def observe_tool_results(self, execution: IRExecution) -> None:
+        """Register eligible tool results for TTL collapse."""
         self._ttl_registry.observe_execution(execution)
 
     async def maybe_rerender(self) -> list[IRBlock] | None:
@@ -1449,11 +1467,12 @@ class ContextHistoryRoundLifecycle(RoundLifecycle):
     Homunculus (``render_context``). Something must hand every generation and
     execution to it, or the entity forgets its own output between turns.
 
-    ``HomunculusRoundLifecycle`` does this as part of full awareness. This
-    lifecycle is the history-only half, for profiles with
-    ``homunculus_lifecycle=False``: blocks (and generation usage, for the token
-    meter) are integrated, and nothing else. There is no gas gauge, no TTL
-    registration, no planner, no footers, and no compaction.
+    Appending blocks is also what triggers block detection, in sessions that
+    have it enabled. ``HomunculusRoundLifecycle`` includes this lifecycle as its
+    first member. Profiles with ``homunculus_lifecycle=False`` use it alone:
+    blocks (and generation usage, for the token meter) are integrated, and
+    nothing else. There is no gas gauge, no TTL registration, no planner, no
+    footers, and no compaction.
     """
 
     def __init__(self, homunculus: Homunculus):
@@ -1476,37 +1495,100 @@ class ContextHistoryRoundLifecycle(RoundLifecycle):
         await self._homunculus.integrate_context_blocks(execution.blocks)
 
 
-class HomunculusRoundLifecycle(RoundLifecycle):
-    """Full awareness: history (with gas gauge + TTL observation) plus
-    between-round nursery, TTL ticks, planner, rerender, and sleep pressure."""
+class GasGaugeRoundLifecycle(RoundLifecycle):
+    def __init__(self, homunculus: Homunculus):
+        self._homunculus = homunculus
+
+    async def after_generate(self, ctx: RoundContext, generation: IRGeneration) -> None:
+        self._homunculus.observe_usage(generation)
+
+
+class ContextEditRoundLifecycle(RoundLifecycle):
+    """Notice what the provider cleared from its own view of the context."""
 
     def __init__(self, homunculus: Homunculus):
         self._homunculus = homunculus
 
-    async def after_generate(
-        self,
-        ctx: RoundContext,
-        generation: IRGeneration,
-    ) -> None:
-        await self._homunculus.integrate_generation(generation)
+    async def after_generate(self, ctx: RoundContext, generation: IRGeneration) -> None:
+        self._homunculus.observe_context_edits(generation)
 
-    async def after_execute(
-        self,
-        ctx: RoundContext,
-        execution: IRExecution,
-    ) -> None:
-        await self._homunculus.integrate_execution(execution)
+
+class NurseryRoundLifecycle(RoundLifecycle):
+    """Harvest finished background work: detections, summaries, metrics."""
+
+    def __init__(self, homunculus: Homunculus):
+        self._homunculus = homunculus
 
     async def between_rounds(self, ctx: RoundContext) -> None:
         await self._homunculus.check_nursery()
+
+    async def on_loop_exit(self, ctx: RoundContext, stop_reason: StopReason) -> None:
+        await self._homunculus.check_nursery()
+
+
+class ToolResultTTLRoundLifecycle(RoundLifecycle):
+    def __init__(self, homunculus: Homunculus):
+        self._homunculus = homunculus
+
+    async def after_execute(self, ctx: RoundContext, execution: IRExecution) -> None:
+        self._homunculus.observe_tool_results(execution)
+
+    async def between_rounds(self, ctx: RoundContext) -> None:
         self._homunculus.tick_round_ttls()
+
+    async def on_loop_exit(self, ctx: RoundContext, stop_reason: StopReason) -> None:
+        if stop_reason == "end_turn":
+            self._homunculus.tick_end_turn_ttls()
+
+
+class PlannerRoundLifecycle(RoundLifecycle):
+    """Plan and apply compaction mid-turn; only watch sleep pressure at the end."""
+
+    def __init__(self, homunculus: Homunculus):
+        self._homunculus = homunculus
+
+    async def between_rounds(self, ctx: RoundContext) -> None:
         await self._homunculus.check_planner()
+
+    async def on_loop_exit(self, ctx: RoundContext, stop_reason: StopReason) -> None:
+        await self._homunculus.check_sleep_pressure()
+
+
+class RerenderRoundLifecycle(RoundLifecycle):
+    """Replace the loop's blocks if anything this round changed the context."""
+
+    def __init__(self, homunculus: Homunculus):
+        self._homunculus = homunculus
+
+    async def between_rounds(self, ctx: RoundContext) -> None:
         maybe_new_blocks = await self._homunculus.maybe_rerender()
         if maybe_new_blocks is not None:
             ctx.blocks = maybe_new_blocks
 
-    async def on_loop_exit(self, ctx: RoundContext, stop_reason: StopReason) -> None:
-        await self._homunculus.check_nursery()
-        if stop_reason == "end_turn":
-            self._homunculus.tick_end_turn_ttls()
-        await self._homunculus.check_sleep_pressure()
+
+class HomunculusRoundLifecycle(CompositeRoundLifecycle):
+    """Full awareness, one subscriber per subsystem.
+
+    The order is load-bearing:
+
+    - history first, so everything after it sees a context that already holds
+      this round's blocks
+    - the nursery before the planner, so it plans over the newest blocks and
+      summaries
+    - TTLs before the planner. A collapse invalidates the token count, and the
+      planner then waits for a fresh one instead of compacting on a stale one
+    - rerender last, because the steps before it are what make it necessary
+    """
+
+    def __init__(self, homunculus: Homunculus):
+        super().__init__(
+            [
+                ContextHistoryRoundLifecycle(homunculus),
+                GasGaugeRoundLifecycle(homunculus),
+                ContextEditRoundLifecycle(homunculus),
+                NurseryRoundLifecycle(homunculus),
+                ToolResultTTLRoundLifecycle(homunculus),
+                PlannerRoundLifecycle(homunculus),
+                RerenderRoundLifecycle(homunculus),
+            ]
+        )

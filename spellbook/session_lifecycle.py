@@ -62,10 +62,17 @@ class SessionLifecycle:
 
 
 class CompositeSessionLifecycle(SessionLifecycle):
-    """Session lifecycles serially executed in list order."""
+    """Session lifecycles serially executed in list order.
+
+    Groups lifecycles that travel together. ``HookBus`` attaches the members
+    individually."""
 
     def __init__(self, lifecycles: list[SessionLifecycle]):
         self._lifecycles = lifecycles
+
+    @property
+    def lifecycles(self) -> tuple[SessionLifecycle, ...]:
+        return tuple(self._lifecycles)
 
     async def on_enter_idle(self, ctx: SessionContext) -> None:
         for lifecycle in self._lifecycles:

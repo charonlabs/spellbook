@@ -310,7 +310,7 @@ rehydrated onto the block, not hidden inside an unrecorded cache update.
 - fork runner
 - nursery
 - generator / executor
-- round lifecycle composition
+- lifecycle subscription, in firing order (`spellbook/hookbus.py`)
 
 This is a real seam. Prefer adding services here rather than hiding construction in arbitrary runtime code.
 

@@ -8,11 +8,12 @@ token used by the Generator and Executor. It's a dataclass not a
 Pydantic model — mutation is expected, and the internal-state
 discipline doesn't need Pydantic's validation machinery.
 
-``RoundLifecycle`` is the hook surface. Subsystems that need to fire
-at round boundaries (TokenMeter, BlockDetector, TTLRegistry, Planner,
-FooterController) will subscribe via this interface. The base class
-has no-op defaults so testable loop tests don't need to implement
-everything.
+``RoundLifecycle`` is the interface the loop and generator fire hooks
+through. In a running session the object behind it is the ``HookBus``
+(``hookbus.py``), which documents who listens to each hook and in what
+order. Subsystems also implement this interface to subscribe several
+hooks at once. The base class has no-op defaults so loop tests don't
+need to implement everything.
 """
 
 from collections.abc import Sequence
@@ -72,16 +73,17 @@ class RoundLifecycle:
 
 
 class CompositeRoundLifecycle(RoundLifecycle):
-    """Lifecycles are serially executed IN LIST ORDER."""
+    """Lifecycles are serially executed IN LIST ORDER.
+
+    Groups lifecycles that travel together. ``HookBus`` attaches the members
+    individually."""
 
     def __init__(self, lifecycles: list[RoundLifecycle]):
         self._lifecycles = lifecycles
 
-    def add_pre(self, lifecycle: RoundLifecycle) -> None:
-        self._lifecycles.insert(0, lifecycle)
-
-    def add_post(self, lifecycle: RoundLifecycle) -> None:
-        self._lifecycles.append(lifecycle)
+    @property
+    def lifecycles(self) -> tuple[RoundLifecycle, ...]:
+        return tuple(self._lifecycles)
 
     async def before_round(self, ctx: RoundContext) -> None:
         for lifecycle in self._lifecycles:

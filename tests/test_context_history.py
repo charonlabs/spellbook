@@ -24,6 +24,7 @@ from spellbook.backends.model_backend import RequestSurface, TokenCounter
 from spellbook.cancel_token import CancelToken
 from spellbook.config import SpellbookConfig
 from spellbook.custom import CustomSurface
+from spellbook.hookbus import HookBus
 from spellbook.ir_types import (
     IRAssistantTextBlock,
     IRBlock,
@@ -180,7 +181,8 @@ async def _turn(manager: SessionManager, text: str) -> None:
 
 
 def _round_lifecycle_names(manager: SessionManager) -> list[str]:
-    return [type(lc).__name__ for lc in manager.round_lifecycle._lifecycles]
+    assert isinstance(manager.round_lifecycle, HookBus)
+    return list(dict.fromkeys(s.name for s in manager.round_lifecycle.subscriptions))
 
 
 class TestHistoryWithoutHomunculusLifecycle:

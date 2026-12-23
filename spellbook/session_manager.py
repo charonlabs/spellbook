@@ -18,6 +18,7 @@ from spellbook.footer import (
 )
 from spellbook.fork import ForkConfig, ForkRunner
 from spellbook.hearth import HearthSettings
+from spellbook.hookbus import HookBus
 from spellbook.ir_types import IRInboundMessage, IRPrefixEpochRecord, IRSkillCatalog
 from spellbook.loop import run_loop
 from spellbook.nursery import Nursery
@@ -32,7 +33,6 @@ from spellbook.refusal import (
 )
 from spellbook.runtime_breadcrumb import spellbook_runtime_breadcrumb
 from spellbook.session_lifecycle import (
-    CompositeSessionLifecycle,
     DreamingOutcome,
     SessionContext,
     SessionLifecycle,
@@ -69,7 +69,7 @@ from .homunculus import (
 )
 from .inbound import InboundInjectionRoundLifecycle, InboundMessageQueue
 from .recorder import Recorder, RecordingRoundLifecycle, RecordTap
-from .round_lifecycle import CompositeRoundLifecycle, RoundLifecycle
+from .round_lifecycle import RoundLifecycle
 
 SessionState = Literal["idle", "running", "dreaming", "suspended"]
 
@@ -490,15 +490,16 @@ class SessionManager:
                     ),
                     turn_idx=recorder.current_turn_idx,
                 )
-        session_lifecycle = lifecycle or SessionLifecycle()
+        # Subscription order is firing order; hookbus.py has the full map.
+        hooks = HookBus()
         if profile.ambient_time:
             assert timekeeper is not None
-            session_lifecycle = CompositeSessionLifecycle(
-                [TimekeeperSessionLifecycle(timekeeper), session_lifecycle]
-            )
+            hooks.attach_session(TimekeeperSessionLifecycle(timekeeper))
+        if lifecycle:
+            hooks.attach_session(lifecycle)
         debug_emitter = DebugEmitter(
             recorder=recorder,
-            session_lifecycle=session_lifecycle,
+            session_lifecycle=hooks,
             settings=settings_from_runtime_config_records(
                 rehydrated.runtime_config_updates
             ),
@@ -574,13 +575,13 @@ class SessionManager:
             if custom_surface is not None
             else None
         )
+        if pre_round_lifecycle:
+            hooks.attach_round(pre_round_lifecycle)
+        hooks.attach_round(RecordingRoundLifecycle(recorder=recorder))
         if profile.homunculus_lifecycle:
-            lifecycles: list[RoundLifecycle] = [
-                RecordingRoundLifecycle(recorder=recorder),
-                HomunculusRoundLifecycle(homunculus=homunculus),
-            ]
+            hooks.attach_round(HomunculusRoundLifecycle(homunculus=homunculus))
             if should_manage_skills:
-                lifecycles.append(
+                hooks.attach_round(
                     SkillManagerRoundLifecycle(
                         footer_c=footer_controller,
                         manager=skill_manager,
@@ -588,7 +589,7 @@ class SessionManager:
                     )
                 )
             if profile.inbound_injection:
-                lifecycles.append(
+                hooks.attach_round(
                     InboundInjectionRoundLifecycle(
                         inbound_queue=inbound_queue,
                         recorder=recorder,
@@ -597,8 +598,8 @@ class SessionManager:
                 )
             if profile.ambient_time:
                 assert timekeeper is not None
-                lifecycles.append(TimekeeperRoundLifecycle(timekeeper))
-            lifecycles.append(
+                hooks.attach_round(TimekeeperRoundLifecycle(timekeeper))
+            hooks.attach_round(
                 FooterControllerRoundLifecycle(
                     controller=footer_controller,
                     recorder=recorder,
@@ -606,21 +607,13 @@ class SessionManager:
                     debug_emitter=debug_emitter,
                 )
             )
-            comp_round_lifecycle = CompositeRoundLifecycle(lifecycles=lifecycles)
         else:
             # History is not an awareness feature: without it the next turn is
             # rendered from inbound messages alone and the entity forgets its own
             # output (thinking, text, tool calls and results) between turns.
-            comp_round_lifecycle = CompositeRoundLifecycle(
-                lifecycles=[
-                    RecordingRoundLifecycle(recorder=recorder),
-                    ContextHistoryRoundLifecycle(homunculus=homunculus),
-                ]
-            )
-        if pre_round_lifecycle:
-            comp_round_lifecycle.add_pre(pre_round_lifecycle)
+            hooks.attach_round(ContextHistoryRoundLifecycle(homunculus=homunculus))
         if post_round_lifecycle:
-            comp_round_lifecycle.add_post(post_round_lifecycle)
+            hooks.attach_round(post_round_lifecycle)
 
         def _on_provider_recovery(recovery: ProviderRecovery) -> None:
             if recovery.sticky_key is not None:
@@ -655,15 +648,15 @@ class SessionManager:
         )
         if executor.meta.provider_bash is not None:
             # Provider safety-review context: the latest human message only.
-            comp_round_lifecycle.add_post(HumanContextRoundLifecycle(executor.meta))
+            hooks.attach_round(HumanContextRoundLifecycle(executor.meta))
         return cls(
             session_id=session_id,
             inbound_queue=inbound_queue,
             homunculus=homunculus,
             generator=generator,
             executor=executor,
-            round_lifecycle=comp_round_lifecycle,
-            session_lifecycle=session_lifecycle,
+            round_lifecycle=hooks,
+            session_lifecycle=hooks,
             recorder=recorder,
             config=config,
             tool_registry=tool_registry,

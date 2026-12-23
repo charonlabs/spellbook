@@ -72,6 +72,10 @@ documented here. It does NOT reach into other subsystems' state — it reads
 events and the tree. If you need a new hook, define it in the HookBus,
 register it in the lifecycle, and document the firing point.
 
+The firing points and the current subscriber order are in the docstring of
+`spellbook/hookbus.py`. Subscription order in `SessionManager.build()` is firing
+order. `scripts/wiring_replay.py` shows whether a wiring change altered behavior.
+
 ## 5. Adding a sub-session / fork kind
 
 1. A `ForkConfig` union member + profile (SessionProfile capability flags —
