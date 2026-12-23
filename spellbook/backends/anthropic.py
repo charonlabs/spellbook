@@ -7,7 +7,10 @@ and request token counting.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field, replace
+import hashlib
+import json
 import logging
 import re
 from collections.abc import Mapping
@@ -22,6 +25,7 @@ from anthropic.types import (
     ImageBlockParam,
     Message,
     MessageParam,
+    MessageTokensCount,
     ParsedContentBlock,
     ParsedMessage,
     ParsedTextBlock,
@@ -350,8 +354,20 @@ class AnthropicGenerationStream(GenerationStream):
         return IRRefusalBlock(segments=segments, details=details)
 
 
+_COUNT_LEDGER_MAX_ENTRIES = 4096
+
+
 class AnthropicTokenCounter(TokenCounter):
-    """TokenCounter implementation for Anthropic models."""
+    """TokenCounter implementation for Anthropic models.
+
+    Counts are exact provider numbers, remembered locally. The ledger is keyed
+    on a digest of the whole request body, so a hit is the provider's own answer
+    to the same question: no estimate, no tolerance. Sleep pricing re-asks about
+    every collapsed block each round above the soft threshold, and almost none
+    of them have changed since the last round.
+
+    Failures are never remembered; the next caller asks again.
+    """
 
     def __init__(
         self,
@@ -363,6 +379,28 @@ class AnthropicTokenCounter(TokenCounter):
         self._client = client
         self._model = model
         self._builder = surface_builder
+        self._ledger: OrderedDict[bytes, int] = OrderedDict()
+
+    async def _count(self, body: dict[str, Any]) -> int:
+        """Exact provider count for ``body``, asked at most once while remembered."""
+        key = hashlib.sha256(json.dumps(body).encode()).digest()
+        known = self._ledger.get(key)
+        if known is not None:
+            self._ledger.move_to_end(key)
+            return known
+        # Bypasses the SDK's typed request transform, which recursively walks the
+        # whole body on the event loop. Ours is already plain JSON; see
+        # ``AnthropicBackend._stream_without_transform``.
+        count = await self._client.messages._post(
+            "/v1/messages/count_tokens",
+            body=body,
+            options=make_request_options(),
+            cast_to=MessageTokensCount,
+        )
+        self._ledger[key] = count.input_tokens
+        if len(self._ledger) > _COUNT_LEDGER_MAX_ENTRIES:
+            self._ledger.popitem(last=False)
+        return count.input_tokens
 
     async def count_block_content(self, block: IRBlock) -> int | None:
         """Best-effort token count for one block's content.
@@ -419,10 +457,8 @@ class AnthropicTokenCounter(TokenCounter):
             # interrupted, unsigned thinking that never reaches the provider.
             return known_thinking
         try:
-            count = await self._client.messages.count_tokens(
-                messages=msgs, model=self._model
-            )
-            return count.input_tokens + known_thinking
+            count = await self._count({"messages": msgs, "model": self._model})
+            return count + known_thinking
         except Exception as e:
             print(f"WARNING: Error when token counting blocks: {e}")
             return None
@@ -438,15 +474,16 @@ class AnthropicTokenCounter(TokenCounter):
 
     async def count_surface(self, surface: RequestSurface) -> int | None:
         try:
-            count = await self._client.messages.count_tokens(
-                system=surface.system,  # type: ignore
-                tools=surface.tools,  # type: ignore
-                messages=surface.messages,  # type: ignore
-                model=self._model,
-                thinking=surface.thinking,  # type: ignore
-                output_config=surface.output_config,  # type: ignore
+            return await self._count(
+                {
+                    "system": surface.system,
+                    "tools": surface.tools,
+                    "messages": surface.messages,
+                    "model": self._model,
+                    "thinking": surface.thinking,
+                    "output_config": surface.output_config,
+                }
             )
-            return count.input_tokens
         except Exception as e:
             print(f"WARNING: Error when token counting surface: {e}")
             return None
@@ -500,13 +537,17 @@ class AnthropicBackend(ModelBackend):
             model=model,
             system=system,
             tools=tools,
-            messages=_ir_blocks_to_message_params(
-                blocks,
-                system_messages=supports_mid_conversation_system(model),
-                cache_breakpoint_before=cache_breakpoint_before,
-                # Park a breakpoint on the first uncleared tool_use: a chunk
-                # event then rewrites only what follows it (P3).
-                frontier_breakpoint_at=clearing_frontier,
+            # SDK param types stop here: inward, a surface is plain JSON dicts.
+            messages=cast(
+                list[dict[str, Any]],
+                _ir_blocks_to_message_params(
+                    blocks,
+                    system_messages=supports_mid_conversation_system(model),
+                    cache_breakpoint_before=cache_breakpoint_before,
+                    # Park a breakpoint on the first uncleared tool_use: a chunk
+                    # event then rewrites only what follows it (P3).
+                    frontier_breakpoint_at=clearing_frontier,
+                ),
             ),
             thinking=self._thinking_config(),
             output_config={"effort": effort},
