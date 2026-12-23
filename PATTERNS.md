@@ -72,6 +72,14 @@ documented here. It does NOT reach into other subsystems' state — it reads
 events and the tree. If you need a new hook, define it in the HookBus,
 register it in the lifecycle, and document the firing point.
 
+A new subsystem ships with TWO tests beyond its own: a replay scenario
+where it COLLIDES with its neighbours (two subscribers with something to
+say in the same round), and a deliberate subscriber-swap proving the
+differential harness notices. *Scar:* the harness's missed mutations were
+all rounds where the swapped pair had nothing to say to each other — a
+differential proof covers only what its scenarios reach (p0-hookbus,
+339/339 and still humble about it).
+
 The firing points and the current subscriber order are in the docstring of
 `spellbook/hookbus.py`. Subscription order in `SessionManager.build()` is firing
 order. `scripts/wiring_replay.py` shows whether a wiring change altered behavior.
