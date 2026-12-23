@@ -1,6 +1,7 @@
+import asyncio
 import json
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +13,7 @@ from spellbook.footer import FooterController
 from spellbook.fork import (
     BlockDetectorResult,
     BlockSummarizerResult,
+    ForkResult,
     ForkRunner,
     PreparedFork,
 )
@@ -859,26 +861,21 @@ class BlockManager:
                 },
             )
             return
+        new_summary = result.summary
+        if new_summary.toks is None:
+            # Normally priced inside the summarize job; this is the retry.
+            new_summary = new_summary.model_copy(
+                update={"toks": await self._count_summary(block, new_summary)}
+            )
         available_modes = block.available_modes
         if "summary" not in available_modes:
             available_modes = block.available_modes + ["summary"]
         new_block = block.model_copy(
             update={
-                "artifacts": block.artifacts + [result.summary],
+                "artifacts": block.artifacts + [new_summary],
                 "available_modes": available_modes,
             }
         )
-        summary_toks = await self._meter.tok_counter.count_blocks(
-            [render_summary(new_block)]
-        )  # this should be quick because short content
-        if summary_toks is not None:
-            new_toks = IRTokenRangeCount(tokens=summary_toks, method="api", exact=True)
-            new_summary = result.summary.model_copy(update={"toks": new_toks})
-            new_block = new_block.model_copy(
-                update={"artifacts": block.artifacts + [new_summary]}
-            )
-        else:
-            new_summary = result.summary
         # we're mutating the list while iterating it here...
         # prob should do something a bit cleaner in the future
         self.semantic_blocks[block.idx] = new_block
@@ -936,7 +933,7 @@ class BlockManager:
             prev_semantic_blocks=prev_semantic_blocks,
         )
         job = self._nursery.submit(
-            prepared.coro,
+            self._summarize_and_price(prepared.coro, block),
             kind="summarize_block",
             source="block_manager",
             key=key,
@@ -946,6 +943,9 @@ class BlockManager:
                 "fork_id": prepared.fork_id,
             },
         )
+        # A job cancelled before its first step never awaits the fork coroutine;
+        # close it so it isn't reported as leaked. No-op once it has run.
+        job.task.add_done_callback(lambda _: prepared.coro.close())
         self._debug_event(
             subsystem="summarizer",
             event="summary_scheduled",
@@ -959,6 +959,35 @@ class BlockManager:
             },
         )
         return True
+
+    async def _summarize_and_price(
+        self, summarize: Coroutine[Any, Any, ForkResult], block: IRSemanticBlock
+    ) -> ForkResult:
+        """Run a summary fork and count its rendered summary in the same job.
+
+        The count is a provider round trip; here it costs the entity nothing,
+        at integration it would hold up a round."""
+        result = await summarize
+        if not isinstance(result, BlockSummarizerResult):
+            return result
+        try:
+            toks = await self._count_summary(block, result.summary)
+        except asyncio.CancelledError:
+            # Shutdown caught us after the fork finished. Hand the summary over
+            # unpriced rather than lose it; integration counts it.
+            return result
+        return result.model_copy(
+            update={"summary": result.summary.model_copy(update={"toks": toks})}
+        )
+
+    async def _count_summary(
+        self, block: IRSemanticBlock, summary: IRSemanticBlockSummary
+    ) -> IRTokenRangeCount | None:
+        priced = block.model_copy(update={"artifacts": [*block.artifacts, summary]})
+        tokens = await self._meter.tok_counter.count_blocks([render_summary(priced)])
+        if tokens is None:
+            return None
+        return IRTokenRangeCount(tokens=tokens, method="api", exact=True)
 
     def _summary_ready(self, block: IRSemanticBlock) -> bool:
         return "summary" in block.available_modes and any(

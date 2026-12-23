@@ -22,8 +22,6 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any, Protocol, Sequence
 
-from anthropic.types import MessageParam
-
 from spellbook.config import SpellbookConfig
 from spellbook.surface_builder import RequestSurfaceBuilder
 
@@ -45,7 +43,7 @@ class RequestSurface:
     model: str
     system: str | list[dict[str, Any]] | None = None
     tools: list[dict[str, Any]] = field(default_factory=list)
-    messages: list[dict[str, Any]] | list[MessageParam] = field(default_factory=list)
+    messages: list[dict[str, Any]] = field(default_factory=list)
     thinking: dict[str, Any] | None = None
     output_config: dict[str, Any] | None = None
     cache_control: dict[str, Any] | None = None

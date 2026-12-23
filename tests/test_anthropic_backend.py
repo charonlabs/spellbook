@@ -624,9 +624,10 @@ class _CountingMessages:
         self.calls: list[dict[str, Any]] = []
         self._per = tokens_per_message
 
-    async def count_tokens(self, **kwargs: Any) -> object:
-        self.calls.append(kwargs)
-        return SimpleNamespace(input_tokens=self._per * len(kwargs["messages"]))
+    async def _post(self, path: str, *, body: dict[str, Any], **_: Any) -> object:
+        assert path == "/v1/messages/count_tokens"
+        self.calls.append(body)
+        return SimpleNamespace(input_tokens=self._per * len(body["messages"]))
 
 
 def _counter(messages: _CountingMessages):

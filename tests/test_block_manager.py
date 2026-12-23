@@ -1809,3 +1809,68 @@ async def test_shutdown_nursery_records_cancelled_fork_shutdown() -> None:
 
     assert fork_runner.integrated_forks == ["detector_shutdown"]
     assert manager._nursery.jobs() == []  # noqa: SLF001
+
+
+class _GatedCounter:
+    """Token counter whose answer waits for ``gate``."""
+
+    def __init__(self) -> None:
+        self.gate = asyncio.Event()
+        self.started = asyncio.Event()
+        self.calls = 0
+
+    async def count_blocks(self, blocks: list[IRBlock]) -> int | None:
+        self.calls += 1
+        self.started.set()
+        await self.gate.wait()
+        return 10
+
+
+@pytest.mark.asyncio
+async def test_round_boundary_never_waits_on_summary_pricing(tmp_path: Path) -> None:
+    manager = _rehydrate_manager(
+        tmp_path,
+        blocks=_user_blocks("a"),
+        semantic_blocks=[_semantic_block(idx=0, start=0, end=0, title="First")],
+    )
+    manager._summarizer = cast(Any, _FakeSummarizer())  # noqa: SLF001
+    counter = _GatedCounter()
+    cast(Any, manager._meter).tok_counter = counter  # noqa: SLF001
+
+    await manager.generate_next_summary()
+    await counter.started.wait()
+    await asyncio.wait_for(manager.check_nursery(), timeout=1)
+    assert manager.semantic_blocks[0].artifacts == []
+
+    counter.gate.set()
+    await _settle()
+    await manager.check_nursery()
+    artifact = manager.semantic_blocks[0].artifacts[0]
+    assert isinstance(artifact, IRSemanticBlockSummary)
+    assert artifact.toks == IRTokenRangeCount(tokens=10, method="api", exact=True)
+    assert counter.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_shutdown_during_summary_pricing_keeps_the_summary(
+    tmp_path: Path,
+) -> None:
+    manager = _rehydrate_manager(
+        tmp_path,
+        blocks=_user_blocks("a"),
+        semantic_blocks=[_semantic_block(idx=0, start=0, end=0, title="First")],
+    )
+    manager._summarizer = cast(Any, _FakeSummarizer())  # noqa: SLF001
+    counter = _GatedCounter()
+    cast(Any, manager._meter).tok_counter = counter  # noqa: SLF001
+
+    await manager.generate_next_summary()
+    await counter.started.wait()
+    shutdown = asyncio.create_task(manager.shutdown_nursery())
+    await _settle()
+    counter.gate.set()
+    await shutdown
+
+    artifact = manager.semantic_blocks[0].artifacts[0]
+    assert isinstance(artifact, IRSemanticBlockSummary)
+    assert artifact.toks == IRTokenRangeCount(tokens=10, method="api", exact=True)
